@@ -290,7 +290,8 @@ public final class WASIBridgeToHost: Sendable {
     }
 
     /// Creates a bridge from a literal environment vector, including repeated keys.
-    internal init(
+    @_spi(WASIPlatform)
+    public init(
         args: [String],
         environmentEntries: [String],
         fileSystemOptions: FileSystemOptions,
