@@ -1384,7 +1384,9 @@ final class WASIImplementation: Sendable {
                 // Renumbering a descriptor onto itself leaves it in place; clearing
                 // the source would otherwise destroy the entry it just installed.
                 guard fd != toFd else { return nil }
+                let closeOnExec = table.closeOnExec.contains(fd)
                 table[toFd] = entry
+                if closeOnExec { table.closeOnExec.insert(toFd) }
                 table[fd] = nil
                 return toEntry
             }

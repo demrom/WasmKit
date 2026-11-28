@@ -27,7 +27,7 @@ extension WASIBridgeToHost {
             guard inherited.count <= 256 else { throw WASIAbi.Errno.E2BIG }
             try withDescriptorTransfer {
                 try underlying.fdTable.withLock { table in
-                    var prepared: [(UInt32, RegularFileEntry)] = []
+                    var prepared: [(UInt32, RegularFileEntry, Bool)] = []
                     var seen: Set<UInt32> = []
                     do {
                         for item in inherited {
@@ -51,13 +51,16 @@ extension WASIBridgeToHost {
                             }
                             let fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
                             prepared.append((item.slot, RegularFileEntry(
-                                fd: FileDescriptor(rawValue: fd), accessMode: accessMode, closeOnExec: item.closeOnExec)))
+                                fd: FileDescriptor(rawValue: fd), accessMode: accessMode), item.closeOnExec))
                         }
                     } catch {
-                        for (_, entry) in prepared { _ = Darwin.close(entry.fd.rawValue) }
+                        for (_, entry, _) in prepared { _ = Darwin.close(entry.fd.rawValue) }
                         throw error
                     }
-                    for (slot, entry) in prepared { table[slot] = .file(entry) }
+                    for (slot, entry, closeOnExec) in prepared {
+                        table[slot] = .file(entry)
+                        if closeOnExec { table.closeOnExec.insert(slot) }
+                    }
                 }
             }
         #else
@@ -67,9 +70,20 @@ extension WASIBridgeToHost {
 
     /// Internal process metadata, independent of Preview 1 fdstat flags.
     @_spi(WASIPlatform) public func processCloseOnExec(_ slot: UInt32) throws -> Bool {
+        try processDescriptorFlags(slot, value: -1) == 1
+    }
+
+    /// Query (-1) or change (0/1) the per-slot flag; status flags are independent.
+    @_spi(WASIPlatform) public func processDescriptorFlags(_ slot: UInt32, value: Int32) throws -> Int32 {
         try underlying.fdTable.withLock { table in
-            guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-            return (entry.asFile() as? RegularFileEntry)?.closeOnExec ?? false
+            guard table[slot] != nil else { throw WASIAbi.Errno.EBADF }
+            switch value {
+            case -1: return table.closeOnExec.contains(slot) ? 1 : 0
+            case 0: table.closeOnExec.remove(slot)
+            case 1: table.closeOnExec.insert(slot)
+            default: throw WASIAbi.Errno.EINVAL
+            }
+            return 0
         }
     }
 

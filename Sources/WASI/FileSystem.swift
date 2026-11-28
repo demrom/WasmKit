@@ -152,6 +152,7 @@ extension WASIEntry {
 struct FdTable {
     private var map: [WASIAbi.Fd: FdEntry]
     private var nextFd: WASIAbi.Fd
+    var closeOnExec: Set<WASIAbi.Fd> = []
 
     init() {
         self.map = [:]
@@ -162,7 +163,10 @@ struct FdTable {
     /// Inserts a resource as the given file descriptor
     subscript(_ fd: WASIAbi.Fd) -> FdEntry? {
         get { self.map[fd] }
-        set { self.map[fd] = newValue }
+        set {
+            self.map[fd] = newValue
+            closeOnExec.remove(fd)
+        }
     }
 
     /// Whether another descriptor can be installed, i.e. the table is below capacity.
@@ -202,6 +206,7 @@ struct FdTable {
             }
         }
         map = map.filter { $0.value.asEntry().isBorrowed }
+        closeOnExec.formIntersection(map.keys)
         if let firstError { throw firstError }
     }
 }

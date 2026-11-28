@@ -106,7 +106,6 @@ extension FdWASIFile {
 struct RegularFileEntry: FdWASIFile {
     let fd: FileDescriptor
     let accessMode: FileAccessMode
-    var closeOnExec = false
 }
 
 extension FdWASIFile {
