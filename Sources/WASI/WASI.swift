@@ -1035,8 +1035,12 @@ final class WASIImplementation: Sendable {
             // Stock wasi-libc queries inheriting rights before path_open.
             // This metadata does not install a guest FD or allow fd_close.
             guard fdTable.withLock({ $0.processDirectory != nil }) else { throw WASIAbi.Errno.EBADF }
-            return WASIAbi.FdStat(fsFileType: .DIRECTORY, fsFlags: [], fsRightsBase: [.PATH_OPEN],
-                                   fsRightsInheriting: .DIRECTORY_INHERITING_RIGHTS)
+            return WASIAbi.FdStat(
+                fsFileType: .DIRECTORY, fsFlags: [],
+                fsRightsBase: [.PATH_OPEN, .PATH_CREATE_DIRECTORY, .PATH_REMOVE_DIRECTORY, .PATH_READLINK,
+                               .PATH_RENAME_SOURCE, .PATH_RENAME_TARGET, .PATH_SYMLINK, .PATH_UNLINK_FILE],
+                fsRightsInheriting: .DIRECTORY_INHERITING_RIGHTS
+            )
         }
         #if os(iOS)
         // a-Shell: make sure standard descriptors appear as a TTY... if they are.
@@ -1470,6 +1474,18 @@ final class WASIImplementation: Sendable {
         return try entry.write(vectored: GuestBuffers(iovs: ioVectors, memory: memory))
     }
 
+    private func validatePinnedPath(_ path: String) throws {
+        guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+        guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+        guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+    }
+
+    private func withPinnedPath<Result>(_ path: String, _ body: (DirEntry) throws -> Result) throws -> Result {
+        try validatePinnedPath(path)
+        guard let cwd = fdTable.withLock({ $0.processDirectory }) else { throw WASIAbi.Errno.EBADF }
+        return try withExtendedLifetime(cwd) { try body(cwd.entry) }
+    }
+
     /// Paths dispatched through legacy handlers must never consume the private
     /// cwd selector as a host descriptor or as a request for the host cwd.
     private func requireOrdinaryPathSlots(_ slots: WASIAbi.Fd...) throws {
@@ -1478,7 +1494,9 @@ final class WASIImplementation: Sendable {
 
     /// Create a directory.
     func path_create_directory(dirFd: WASIAbi.Fd, path: String) throws {
-        try requireOrdinaryPathSlots(dirFd)
+        if dirFd == FdTable.processDirectorySlot {
+            return try withPinnedPath(path) { try $0.createDirectory(atPath: path) }
+        }
         #if os(iOS)
         var actualPath = path
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
@@ -1614,14 +1632,11 @@ final class WASIImplementation: Sendable {
         fdflags: WASIAbi.Fdflags
     ) throws -> WASIAbi.Fd {
         if dirFd == FdTable.processDirectorySlot {
-            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
-            guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
-            guard let cwd = fdTable.withLock({ $0.processDirectory }) else { throw WASIAbi.Errno.EBADF }
             guard let host = fileSystem as? HostFileSystem else { throw WASIAbi.Errno.ENOTSUP }
             // Keep the directory alive without locking the table over open.
-            return try withExtendedLifetime(cwd) {
+            return try withPinnedPath(path) { cwd in
                 try host.openAt(
-                    dirFd: cwd.entry, path: path, oflags: oflags, fsRightsBase: fsRightsBase,
+                    dirFd: cwd, path: path, oflags: oflags, fsRightsBase: fsRightsBase,
                     fdflags: fdflags, symlinkFollow: dirFlags.contains(.SYMLINK_FOLLOW)
                 ) { entry in
                     try fdTable.withLock { try $0.push(entry) }
@@ -1671,27 +1686,20 @@ final class WASIImplementation: Sendable {
 
     /// Read the contents of a symbolic link.
     func path_readlink<M: GuestMemory>(fd: WASIAbi.Fd, path: String, buffer: UnsafeGuestBufferPointer<UInt8>, memory: M) throws -> WASIAbi.Size {
-        try requireOrdinaryPathSlots(fd)
-        #if os(iOS)
-        // Sometimes, Wasi removes the "/" at the beginning of absolute paths
-        var actualPath = path
-        if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
-            actualPath = "/" + path
-        }
-        let linkedFile = try FileManager().destinationOfSymbolicLink(atPath: actualPath)
-        let linkBytes: [UInt8] = Array(linkedFile.utf8)
-        let bytesWritten = min(Int(buffer.count), linkBytes.count)
-        if bytesWritten > 0 {
-            buffer.withHostPointer(in: memory) { hostBuffer in
-                linkBytes.withUnsafeBytes { linkBytes in
-                    guard let source = linkBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    hostBuffer.baseAddress?.update(from: source, count: bytesWritten)
+        let linkBytes: [UInt8]
+        if fd == FdTable.processDirectorySlot {
+            linkBytes = try withPinnedPath(path) { try $0.readlink(atPath: path) }
+        } else {
+            #if os(iOS)
+                var actualPath = path
+                if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
+                    actualPath = "/" + path
                 }
-            }
+                linkBytes = try Array(FileManager().destinationOfSymbolicLink(atPath: actualPath).utf8)
+            #else
+                linkBytes = try directoryEntry(fd: fd).readlink(atPath: path)
+            #endif
         }
-        #else
-        let dirEntry = try directoryEntry(fd: fd)
-        let linkBytes = try dirEntry.readlink(atPath: path)
         let bytesWritten = min(Int(buffer.count), linkBytes.count)
         if bytesWritten > 0 {
             // Map the prefix the link fills, not the whole buffer the guest
@@ -1703,13 +1711,14 @@ final class WASIImplementation: Sendable {
                 }
             }
         }
-        #endif
         return WASIAbi.Size(bytesWritten)
     }
 
     /// Remove a directory.
     func path_remove_directory(dirFd: WASIAbi.Fd, path: String) throws {
-        try requireOrdinaryPathSlots(dirFd)
+        if dirFd == FdTable.processDirectorySlot {
+            return try withPinnedPath(path) { try $0.removeDirectory(atPath: path) }
+        }
         #if os(iOS)
         var actualPath = path
         if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
@@ -1729,7 +1738,24 @@ final class WASIImplementation: Sendable {
         oldFd: WASIAbi.Fd, oldPath: String,
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
-        try requireOrdinaryPathSlots(oldFd, newFd)
+        if oldFd == FdTable.processDirectorySlot || newFd == FdTable.processDirectorySlot {
+            try validatePinnedPath(oldPath)
+            try validatePinnedPath(newPath)
+            return try fdTable.withLock { table in
+                func pathDirectory(_ slot: WASIAbi.Fd) throws -> any WASIDir {
+                    if slot == FdTable.processDirectorySlot {
+                        guard let cwd = table.processDirectory else { throw WASIAbi.Errno.EBADF }
+                        return cwd.entry
+                    }
+                    guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                    guard case .directory(let directory) = entry else { throw WASIAbi.Errno.ENOTDIR }
+                    return directory
+                }
+                let source = try pathDirectory(oldFd)
+                let destination = try pathDirectory(newFd)
+                try source.rename(from: oldPath, toDir: destination, to: newPath)
+            }
+        }
         #if os(iOS)
         var actualOldPath = oldPath
         var actualNewPath = newPath
@@ -1767,7 +1793,10 @@ final class WASIImplementation: Sendable {
 
     /// Create a symbolic link.
     func path_symlink(oldPath: String, dirFd: WASIAbi.Fd, newPath: String) throws {
-        try requireOrdinaryPathSlots(dirFd)
+        if dirFd == FdTable.processDirectorySlot {
+            guard !oldPath.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            return try withPinnedPath(newPath) { try $0.symlink(from: oldPath, to: newPath) }
+        }
         #if os(iOS)
         var actualOldPath = oldPath
         var actualNewPath = newPath
@@ -1797,7 +1826,9 @@ final class WASIImplementation: Sendable {
 
     /// Unlink a file.
     func path_unlink_file(dirFd: WASIAbi.Fd, path: String) throws {
-        try requireOrdinaryPathSlots(dirFd)
+        if dirFd == FdTable.processDirectorySlot {
+            return try withPinnedPath(path) { try $0.removeFile(atPath: path) }
+        }
         #if os(iOS)
         var actualPath = path
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
