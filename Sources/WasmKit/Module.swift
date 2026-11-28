@@ -165,6 +165,33 @@ public struct Module: Sendable {
         Instance(handle: try self.instantiateHandle(store: store, imports: imports), store: store)
     }
 
+    /// Stage a standalone Preview 1 command before transferring execution to it.
+    /// The caller supplies a fresh store for the replacement image. This links
+    /// and compiles without calling guest or host functions. Core start sections,
+    /// their deferred fork form, and imported state are not supported here.
+    @_spi(WASIPlatform)
+    public func prepareWASICommand(store: Store, imports: Imports = [:]) throws -> Instance {
+        guard start == nil, !exports.contains(where: { $0.name == "__ashell_fork_v1_start" }) else {
+            throw WasmKitError("A prepared command cannot declare an implicit or deferred core start")
+        }
+        guard self.imports.allSatisfy({ item in
+            if case .function = item.descriptor { return true }
+            return false
+        }) else {
+            throw WasmKitError("A prepared command cannot modify imported store resources while linking")
+        }
+        guard exportedFunctionType(named: "_start") == FunctionType(parameters: [], results: []) else {
+            throw WasmKitError("A prepared command needs a () -> () _start function")
+        }
+        guard exports.contains(where: { item in
+            if case .memory = item.descriptor { return item.name == "memory" }
+            return false
+        }) else {
+            throw WasmKitError("A prepared command needs a memory export")
+        }
+        return Instance(handle: try instantiateHandle(store: store, imports: imports, eagerCompilation: true), store: store)
+    }
+
     /// Returns the type of an exported function, if it exists.
     ///
     /// This is metadata only; it does not instantiate the module.
@@ -192,7 +219,9 @@ public struct Module: Sendable {
 
     /// > Note:
     /// <https://webassembly.github.io/spec/core/exec/modules.html#instantiation>
-    private func instantiateHandle(store: Store, imports: Imports, isDebuggable: Bool = false) throws -> InternalInstance {
+    private func instantiateHandle(
+        store: Store, imports: Imports, isDebuggable: Bool = false, eagerCompilation: Bool = false
+    ) throws -> InternalInstance {
         try ModuleValidator(module: self).validate()
 
         // Steps 5-8.
@@ -229,8 +258,7 @@ public struct Module: Sendable {
             _ = try startFunction.invoke([], store: store)
         }
 
-        // Compile all functions eagerly if the engine is in eager compilation mode
-        if store.engine.configuration.compilationMode == .eager {
+        if eagerCompilation || store.engine.configuration.compilationMode == .eager {
             try instance.withValue {
                 try $0.compileAllFunctions(store: store)
             }
