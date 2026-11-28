@@ -7,6 +7,53 @@
     @_spi(WASIPlatform) import WASI
 
     @Suite struct ProcessExecBridgeTests {
+        @Test func completeSnapshotKeepsSocketViewsAndPrivateDirectory() throws {
+            var sockets: [CInt] = [-1, -1]
+            try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+            defer { for socket in sockets { _ = Darwin.close(socket) } }
+            let directory = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(directory >= 0)
+            defer { _ = Darwin.close(directory) }
+            var identity = stat()
+            try #require(fstat(directory, &identity) == 0)
+            let parent = try WASIBridgeToHost(fileSystem: .host())
+            try parent.runAndClose { parent in
+                try parent.installInheritedProcessDescriptors([
+                    .init(descriptor: sockets[0], slot: 0, closeOnExec: false, kind: .file, guestAccess: .read),
+                    .init(descriptor: sockets[0], slot: 1, closeOnExec: true, kind: .file, guestAccess: .write)
+                ])
+                try parent.installProcessWorkingDirectory(directory)
+                var borrowed: [(CInt, stat)] = []
+                try parent.withProcessDescriptorSnapshot { entries, cwd in
+                    #expect(entries.map(\.slot) == [0, 1])
+                    #expect(entries.map(\.closeOnExec) == [false, true])
+                    #expect(entries.map(\.guestAccess) == [.read, .write])
+                    var observed = stat()
+                    try #require(fstat(cwd, &observed) == 0)
+                    #expect(observed.st_dev == identity.st_dev && observed.st_ino == identity.st_ino)
+                    for fd in entries.map(\.descriptor) + [cwd] {
+                        var attributes = stat()
+                        try #require(fstat(fd, &attributes) == 0)
+                        borrowed.append((fd, attributes))
+                    }
+                    let child = try WASIBridgeToHost(fileSystem: .host())
+                    try child.runAndClose { child in
+                        try child.installInheritedProcessDescriptors(entries)
+                        #expect(!child.containsProcessDescriptor(2))
+                        #expect(try child.processCloseOnExec(1))
+                        #expect(throws: WASIAbi.Errno.EBADF) {
+                            _ = try child.duplicateProcessHostDescriptor(0, writing: true)
+                        }
+                    }
+                }
+                for (fd, original) in borrowed {
+                    // A concurrently running test can reuse the descriptor number.
+                    var current = stat()
+                    #expect(fstat(fd, &current) == -1 || current.st_dev != original.st_dev || current.st_ino != original.st_ino)
+                }
+            }
+        }
+
         @Test func replacementKeepsOnlyLiveSlotsWithTheirOriginalAccessModes() throws {
             let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path
             let fd = open(path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
