@@ -289,20 +289,19 @@ public final class WASIBridgeToHost: Sendable {
         )
     }
 
-    /// Creates a new WASI bridge with custom file system options.
-    ///
-    private init(
+    /// Creates a bridge from a literal environment vector, including repeated keys.
+    internal init(
         args: [String],
-        environment: [String: String],
+        environmentEntries: [String],
         fileSystemOptions: FileSystemOptions,
-        wallClock: WallClock,
-        monotonicClock: MonotonicClock,
-        randomGenerator: RandomBufferGenerator
+        wallClock: WallClock = SystemWallClock(),
+        monotonicClock: MonotonicClock = SystemMonotonicClock(),
+        randomGenerator: RandomBufferGenerator = SystemRandomNumberGenerator()
     ) throws {
         let fileSystem = try fileSystemOptions.factory()
         self.underlying = try WASIImplementation(
             args: args,
-            environment: environment,
+            environment: environmentEntries,
             fileSystem: fileSystem,
             wallClock: wallClock,
             monotonicClock: monotonicClock,
@@ -337,7 +336,7 @@ public final class WASIBridgeToHost: Sendable {
         randomGenerator: RandomBufferGenerator = SystemRandomNumberGenerator()
     ) throws {
         try self.init(
-            args: args, environment: environment, fileSystemOptions: fileSystemOptions,
+            args: args, environmentEntries: environment.map { "\($0.key)=\($0.value)" }, fileSystemOptions: fileSystemOptions,
             wallClock: wallClock, monotonicClock: monotonicClock,
             randomGenerator: randomGenerator
         )

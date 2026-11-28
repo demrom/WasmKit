@@ -838,7 +838,7 @@ public struct WASIHostModule<M: GuestMemory & SendableMetatype>: Sendable {
 
 final class WASIImplementation: Sendable {
     private let args: [String]
-    private let environment: [String: String]
+    private let environment: [String]
     private let wallClock: WallClock
     private let monotonicClock: MonotonicClock
     // `var` because the single-threaded PlatformMutex fallback mutates in
@@ -850,7 +850,7 @@ final class WASIImplementation: Sendable {
 
     init(
         args: [String] = [],
-        environment: [String: String] = [:],
+        environment: [String] = [],
         fileSystem: FileSystemImplementation,
         wallClock: WallClock,
         monotonicClock: MonotonicClock,
@@ -923,10 +923,10 @@ final class WASIImplementation: Sendable {
     func environ_get<M: GuestMemory>(environ: UnsafeGuestPointer<UnsafeGuestPointer<UInt8>>, environBuffer: UnsafeGuestPointer<UInt8>, memory: M) {
         var offsets = environ
         var buffer = environBuffer
-        for (key, value) in environment {
+        for entry in environment {
             offsets.write(buffer, to: memory)
             offsets += 1
-            let count = "\(key)=\(value)".utf8CString.withUnsafeBytes { bytes in
+            let count = entry.utf8CString.withUnsafeBytes { bytes in
                 let count = UInt32(bytes.count)
                 buffer.raw.withHostPointer(in: memory, count: bytes.count) { hostDestBuffer in
                     hostDestBuffer.copyMemory(from: bytes)
@@ -940,10 +940,7 @@ final class WASIImplementation: Sendable {
     /// Return environment variable data sizes.
     /// - Returns: Tuple of number of environment variables and required buffer size
     func environ_sizes_get() -> (WASIAbi.Size, WASIAbi.Size) {
-        let bufferSize = environment.reduce(0) {
-            // `utf8CString` returns null-terminated bytes and WASI also expect it
-            $0 + $1.key.utf8CString.count /* = */ + 1 + $1.value.utf8CString.count
-        }
+        let bufferSize = environment.reduce(0) { $0 + $1.utf8CString.count }
         return (WASIAbi.Size(environment.count), WASIAbi.Size(bufferSize))
     }
 

@@ -26,7 +26,7 @@
                 try old.duplicateProcessDescriptor(1, to: 60)
                 try old.duplicateProcessDescriptor(60, to: 2)
                 _ = try old.processDescriptorFlags(2, value: 1)
-                let replacement = try old.makeProcessExecBridge(args: ["custom"], environment: [:])
+                let replacement = try old.makeProcessExecBridge(args: ["custom"], environmentEntries: [])
                 try replacement.runAndClose { replacement in
                     #expect(!old.containsProcessDescriptor(0))
                     #expect(old.containsProcessDescriptor(2)) // Preparing a replacement does not consume the old image.

@@ -117,12 +117,13 @@ extension WASIBridgeToHost {
     /// Stdio and preopens are inherited in their exact slots; closed and
     /// CLOEXEC slots stay vacant. The caller owns and must close the result.
     @_spi(WASIPlatform) public func makeProcessExecBridge(
-        args: [String], environment: [String: String]
+        args: [String], environmentEntries: [String]
     ) throws -> WASIBridgeToHost {
         #if canImport(Darwin)
             try withDescriptorTransfer {
                 let fs = underlying.fileSystem
-                let replacement = try WASIBridgeToHost(args: args, environment: environment, fileSystem: .custom { fs })
+                let replacement = try WASIBridgeToHost(args: args, environmentEntries: environmentEntries,
+                                                       fileSystemOptions: .custom { fs })
                 do {
                     // The replacement is private. Copy directly from the locked
                     // source into it, with no callback or RPC holding either lock.
