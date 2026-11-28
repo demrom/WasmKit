@@ -12,6 +12,21 @@ extension WASIBridgeToHost {
         underlying.fdTable.withLock { $0.processDirectory != nil }
     }
 
+    /// Initialize the private cwd from a borrowed, already open directory.
+    /// The caller keeps ownership of the original descriptor.
+    @_spi(WASIPlatform) public func installProcessWorkingDirectory(_ descriptor: CInt) throws {
+        #if canImport(Darwin) && FileSystem
+            try withDescriptorTransfer {
+                guard try Self.fileType(descriptor) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
+                let fd = try valueOrErrno { fcntl(descriptor, F_DUPFD_CLOEXEC, 5) }
+                let directory = ProcessWorkingDirectory(fd: FileDescriptor(rawValue: fd))
+                underlying.fdTable.withLock { $0.processDirectory = directory }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Resolve a new confined cwd through an open directory capability. A
     /// failure leaves the previous cwd untouched; closing `slot` has no effect
     /// on the new cwd. `slot` may be the distinguished cwd directory argument.
