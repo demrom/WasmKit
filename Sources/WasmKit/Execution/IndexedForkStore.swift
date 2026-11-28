@@ -25,6 +25,8 @@ public struct ForkStoreSnapshot: Sendable {
     fileprivate let memory: [UInt8]
     fileprivate let globals: [Scalar]
     fileprivate let tables: [[Int?]]
+    fileprivate let emptyData: [Bool]
+    fileprivate let emptyElements: [Bool]
 }
 
 extension Instance {
@@ -69,7 +71,14 @@ extension Instance {
             }
         }
         let bytes = memory.byteCount == 0 ? [] : memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { Array($0) }
-        return ForkStoreSnapshot(imageSHA256: imageSHA256, memory: bytes, globals: scalars, tables: tables)
+        // A segment's only mutable state is whether it has been dropped.
+        // An originally empty segment is observationally identical to a
+        // dropped segment. The child already has its own payload and refs.
+        return ForkStoreSnapshot(
+            imageSHA256: imageSHA256, memory: bytes, globals: scalars, tables: tables,
+            emptyData: handle.dataSegments.map { $0.withValue { $0.data.isEmpty } },
+            emptyElements: handle.elementSegments.map { $0.withValue { $0.references.isEmpty } }
+        )
     }
 
     fileprivate func indexedForkResources() throws -> (Memory, [Global]) {
@@ -77,6 +86,7 @@ extension Instance {
             handle.memories.count == 1, !memory.type.shared, !memory.type.isMemory64,
             handle.functions.count <= forkIndexBudget, handle.tables.count <= forkIndexBudget,
             handle.globals.count <= forkIndexBudget,
+            handle.dataSegments.count <= forkIndexBudget, handle.elementSegments.count <= forkIndexBudget,
             handle.tables.allSatisfy({ $0.withValue { $0.tableType.elementType == .funcRef && !$0.tableType.limits.isMemory64 } })
         else { throw WasmKitError("Unsupported indexed fork store shape") }
         let globals = handle.globals.enumerated().compactMap { index, global in
@@ -94,15 +104,15 @@ extension Module {
         store: Store, imports: Imports = [:]
     ) throws -> Instance {
         guard imageSHA256 == snapshot.imageSHA256 else { throw WasmKitError("Indexed fork image identity mismatch") }
-        guard start == nil, importsAreFunctionsOnly, elements.allSatisfy({ $0.mode != .passive }),
-            data.allSatisfy({ if case .active = $0 { return true }; return false }),
+        guard start == nil, importsAreFunctionsOnly,
+            data.count == snapshot.emptyData.count, elements.count == snapshot.emptyElements.count,
             memoryTypes.count == 1, !memoryTypes[0].shared, !memoryTypes[0].isMemory64,
             memoryTypes[0].min <= UInt64(snapshot.memory.count / MemoryEntity.pageSize),
             tableTypes.count == snapshot.tables.count,
             zip(tableTypes, snapshot.tables).allSatisfy({ type, entries in
                 type.elementType == .funcRef && !type.limits.isMemory64 && type.limits.min <= UInt64(entries.count)
             })
-        else { throw WasmKitError("Unsupported indexed fork image: imported state, implicit start, passive state or incompatible resources") }
+        else { throw WasmKitError("Unsupported indexed fork image: imported state, implicit start or incompatible resources") }
         let child = try instantiate(store: store, imports: imports)
         try child.handle.withValue { try $0.compileAllFunctions(store: store) }
         let (memory, globals) = try child.indexedForkResources()
@@ -131,6 +141,18 @@ extension Module {
                     return .function(try child.handle.functions[validating: index].bitPattern)
                 }
                 try table.initialize(refs, from: 0, to: 0, count: refs.count)
+            }
+        }
+        for (segment, empty) in zip(child.handle.dataSegments, snapshot.emptyData) {
+            try segment.withValue {
+                if empty { $0.drop() }
+                else if $0.data.isEmpty { throw WasmKitError("Indexed fork data segment is missing") }
+            }
+        }
+        for (segment, empty) in zip(child.handle.elementSegments, snapshot.emptyElements) {
+            try segment.withValue {
+                if empty { $0.drop() }
+                else if $0.references.isEmpty { throw WasmKitError("Indexed fork element segment is missing") }
             }
         }
         return child

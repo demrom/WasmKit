@@ -67,7 +67,41 @@ import WAT
         #expect(startupCalls == 1)
     }
 
-    @Test func rejectsImplicitStartAndPassiveStateBeforeEnteringGuest() throws {
+    @Test func preservesPassiveSegmentAvailabilityInTheChild() throws {
+        let module = try parseWasm(bytes: wat2wasm("""
+            (module
+              (type $number (func (result i32)))
+              (memory (export "memory") (export "__ashell_fork_v1_memory") 1)
+              (table 1 funcref)
+              (data $keepBytes "R")
+              (data $dropBytes "X")
+              (elem $keepFunction func $entry)
+              (elem $dropFunction func $entry)
+              (func $entry (type $number) i32.const 59)
+              (func (export "seed") data.drop $dropBytes elem.drop $dropFunction)
+              (func (export "kept") (result i32 i32)
+                i32.const 0 i32.const 0 i32.const 1 memory.init $keepBytes
+                i32.const 0 i32.const 0 i32.const 1 table.init $keepFunction
+                i32.const 0 i32.load8_u
+                i32.const 0 call_indirect (type $number))
+              (func (export "bytesDropped")
+                i32.const 0 i32.const 0 i32.const 1 memory.init $dropBytes)
+              (func (export "functionDropped")
+                i32.const 0 i32.const 0 i32.const 1 table.init $dropFunction))
+            """))
+        let digest = [UInt8](repeating: 0x52, count: 32)
+        let parent = try module.instantiate(store: Store(engine: Engine()))
+        try #require(parent.exports[function: "seed"]).invoke()
+        let snapshot = try parent.captureIndexedForkStore(imageSHA256: digest)
+        let child = try module.restoreIndexedForkStore(snapshot, imageSHA256: digest, store: Store(engine: Engine()))
+        #expect(try #require(child.exports[function: "kept"]).invoke() == [.i32(82), .i32(59)])
+        for name in ["bytesDropped", "functionDropped"] {
+            let useDropped = try #require(child.exports[function: name])
+            #expect(throws: Trap.self) { _ = try useDropped.invoke() }
+        }
+    }
+
+    @Test func rejectsImplicitStartBeforeEnteringGuest() throws {
         let prefix = #"(module (import "ashell_v1" "startup_witness" (func $startup))"#
         let memory = #"(memory (export "memory") (export "__ashell_fork_v1_memory") 1)"#
         let module = try parseWasm(bytes: wat2wasm(prefix + memory + ")"))
@@ -82,15 +116,14 @@ import WAT
         let parentStore = Store(engine: Engine())
         let parent = try module.instantiate(store: parentStore, imports: imports(parentStore))
         let snapshot = try parent.captureIndexedForkStore(imageSHA256: digest)
-        for suffix in ["(func $entry call $startup)(start $entry)", "(data \"passive\")"] {
-            // Reuse the fixture identity deliberately to exercise the engine's
-            // shape check independently of the caller's byte authentication.
-            let unsupported = try parseWasm(bytes: wat2wasm(prefix + memory + suffix + ")"))
-            let childStore = Store(engine: Engine())
-            #expect(throws: WasmKitError.self) {
-                _ = try unsupported.restoreIndexedForkStore(snapshot, imageSHA256: digest,
-                                                            store: childStore, imports: imports(childStore))
-            }
+        // Reuse the fixture identity deliberately to exercise the engine's
+        // shape check independently of the caller's byte authentication.
+        let suffix = "(func $entry call $startup)(start $entry)"
+        let unsupported = try parseWasm(bytes: wat2wasm(prefix + memory + suffix + ")"))
+        let childStore = Store(engine: Engine())
+        #expect(throws: WasmKitError.self) {
+            _ = try unsupported.restoreIndexedForkStore(snapshot, imageSHA256: digest,
+                                                        store: childStore, imports: imports(childStore))
         }
         #expect(started == 0)
     }
