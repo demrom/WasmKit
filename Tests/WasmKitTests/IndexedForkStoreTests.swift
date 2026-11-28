@@ -136,6 +136,42 @@ import WAT
         }
     }
 
+    @Test func rewindMetadataMustMatchTheDecodedMemoryHeader() throws {
+        let image = try parseWasm(bytes: wat2wasm("""
+            (module
+              (memory (export "memory") (export "__ashell_fork_v1_memory") 2)
+              (func (export "save")
+                i32.const 64 i32.const 80 i32.store
+                i32.const 68 i32.const 65608 i32.store))
+            """))
+        let digest = [UInt8](repeating: 0x72, count: 32)
+        let parent = try image.instantiate(store: Store(engine: Engine()))
+        try #require(parent.exports[function: "save"]).invoke()
+        let wire = try parent.captureIndexedForkStore(imageSHA256: digest).encode()
+        let snapshot = try ForkStoreSnapshot.decode(wire, imageSHA256: digest)
+        try snapshot.validateAsyncifyRewind(data: 64, length: 65544, stackPointer: 131072)
+        let invalid: [(UInt32, UInt32, UInt32)] = [
+            (0, 65544, 131072), (65, 65544, 131072), (64, 7, 131072), (64, 65545, 131072),
+            (64, 65543, 131072), (64, 65544, 131073), (.max - 3, 64, 131072),
+            (131068, 8, 131072),
+        ]
+        for (data, length, stack) in invalid {
+            #expect(throws: WasmKitError.self) {
+                try snapshot.validateAsyncifyRewind(data: data, length: length, stackPointer: stack)
+            }
+        }
+        for cursor: UInt8 in [64, 0xff] {
+            var invalidHeader = wire
+            // There are no index records, so linear memory starts at byte 60.
+            invalidHeader[60 + 64] = cursor
+            if cursor == 0xff { invalidHeader[60 + 66] = 2 }
+            let decoded = try ForkStoreSnapshot.decode(invalidHeader, imageSHA256: digest)
+            #expect(throws: WasmKitError.self) {
+                try decoded.validateAsyncifyRewind(data: 64, length: 65544, stackPointer: 131072)
+            }
+        }
+    }
+
     @Test func rejectsImplicitStartBeforeEnteringGuest() throws {
         let prefix = #"(module (import "ashell_v1" "startup_witness" (func $startup))"#
         let memory = #"(memory (export "memory") (export "__ashell_fork_v1_memory") 1)"#

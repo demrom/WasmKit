@@ -113,6 +113,22 @@ public struct ForkStoreSnapshot: Sendable {
             emptyElements: availability.suffix(elementCount).map { $0 == 1 })
     }
 
+    /// Check the Binaryen wasm32 rewind header without executing guest code.
+    /// The framed stack is bounded to the packaging profile's 64 KiB buffer.
+    @_spi(WASIPlatform)
+    public func validateAsyncifyRewind(data: UInt32, length: UInt32, stackPointer: UInt32) throws {
+        let invalid = WasmKitError("Invalid indexed fork rewind metadata")
+        guard data > 0, data % 4 == 0, (8...(64 * 1024 + 8)).contains(length),
+              length <= memory.count, data <= memory.count - Int(length), stackPointer <= memory.count else { throw invalid }
+        let start = Int(data)
+        let size = Int(length)
+        let (cursor, limit) = memory.withUnsafeBytes { bytes in
+            (UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start, as: UInt32.self)),
+             UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: start + 4, as: UInt32.self)))
+        }
+        guard cursor >= start + 8, cursor <= limit, limit == start + size else { throw invalid }
+    }
+
     private struct WireInput {
         let bytes: [UInt8]
         private(set) var offset = 0
