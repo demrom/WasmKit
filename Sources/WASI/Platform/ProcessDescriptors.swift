@@ -5,6 +5,32 @@
 // The command bridge must mask pthread cancellation through each ownership
 // transfer, including receipt of any returned raw host descriptor.
 extension WASIBridgeToHost {
+    /// A distinguished directory argument for path operations, not an FD slot.
+    @_spi(WASIPlatform) public static let processWorkingDirectorySlot = FdTable.processDirectorySlot
+
+    /// Resolve a new confined cwd through an open directory capability. A
+    /// failure leaves the previous cwd untouched; closing `slot` has no effect
+    /// on the new cwd. `slot` may be the distinguished cwd directory argument.
+    @_spi(WASIPlatform) public func changeProcessDirectory(directory slot: UInt32, path: String) throws {
+        #if canImport(Darwin) && FileSystem
+            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+            guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            try withDescriptorTransfer {
+                let base = try underlying.fdTable.withLock { try Self.duplicateProcessDirectory(in: $0, slot: slot) }
+                defer { _ = Darwin.close(base) }
+                let opened = try SandboxPrimitives.openAt(
+                    start: FileDescriptor(rawValue: base), path: GuestPath(path),
+                    mode: .readOnly, options: [.directory, .nonBlocking], permissions: [])
+                defer { try? opened.close() }
+                let fd = try valueOrErrno { fcntl(opened.rawValue, F_DUPFD_CLOEXEC, 5) }
+                let directory = ProcessWorkingDirectory(fd: FileDescriptor(rawValue: fd))
+                underlying.fdTable.withLock { $0.processDirectory = directory }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// An open native description projected into the guest descriptor namespace.
     /// The embedder keeps ownership of the incoming host descriptor.
     @_spi(WASIPlatform) public struct InheritedDescriptor: Sendable {
@@ -44,7 +70,7 @@ extension WASIBridgeToHost {
                 try underlying.fdTable.withLock { table in
                     var seen: Set<UInt32> = []
                     for item in inherited {
-                        guard item.slot <= UInt32(Int32.max), seen.insert(item.slot).inserted else {
+                        guard item.slot < Self.processWorkingDirectorySlot, seen.insert(item.slot).inserted else {
                             throw WASIAbi.Errno.EINVAL
                         }
                         guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
@@ -67,7 +93,7 @@ extension WASIBridgeToHost {
                             case .directory(let label):
                                 guard try Self.fileType(item.descriptor) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
                                 fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
-                                entry = .directory(DirEntry(preopenPath: label, fd: FileDescriptor(rawValue: fd)))
+                                entry = .directory(DirEntry(preopenPath: label, fd: FileDescriptor(rawValue: fd), confinesPaths: true))
                             }
                             prepared.append((item.slot, entry, fd, item.closeOnExec))
                         }
@@ -129,6 +155,7 @@ extension WASIBridgeToHost {
                     // source into it, with no callback or RPC holding either lock.
                     try underlying.fdTable.withLock { table in
                         try replacement.installInheritedProcessDescriptors(Self.processDescriptorSources(in: table, forExec: true))
+                        replacement.underlying.fdTable.withLock { $0.processDirectory = table.processDirectory }
                     }
                     return replacement
                 } catch {
@@ -188,12 +215,7 @@ extension WASIBridgeToHost {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
             return try withDescriptorTransfer {
-                let directory = try underlying.fdTable.withLock { table in
-                    guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-                    guard case .directory(let directory) = entry else { throw WASIAbi.Errno.ENOTDIR }
-                    guard let builtin = directory as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
-                    return try valueOrErrno { fcntl(builtin.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
-                }
+                let directory = try underlying.fdTable.withLock { try Self.duplicateProcessDirectory(in: $0, slot: slot) }
                 defer { _ = Darwin.close(directory) }
                 // Do not enter the legacy iOS path_open fallback through the
                 // process-wide cwd. Nonblocking prevents a FIFO from hanging
@@ -218,6 +240,20 @@ extension WASIBridgeToHost {
     }
 
     #if canImport(Darwin)
+        private static func duplicateProcessDirectory(in table: FdTable, slot: UInt32) throws -> CInt {
+            let directory: DirEntry
+            if slot == processWorkingDirectorySlot {
+                guard let cwd = table.processDirectory else { throw WASIAbi.Errno.EBADF }
+                directory = cwd.entry
+            } else {
+                guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
+                guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+                directory = builtin
+            }
+            return try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+        }
+
         private static func fileType(_ fd: CInt) throws -> mode_t {
             var attributes = stat()
             try valueOrErrno { Darwin.fstat(fd, &attributes) }
@@ -294,6 +330,7 @@ extension WASIBridgeToHost {
     /// POSIX `dup2` in the guest namespace. This never moves or consumes `source`.
     @_spi(WASIPlatform) public func duplicateProcessDescriptor(_ source: UInt32, to target: UInt32) throws {
         #if canImport(Darwin)
+            guard target != Self.processWorkingDirectorySlot else { throw WASIAbi.Errno.EBADF }
             let displaced = try underlying.fdTable.withLock { table -> (any WASIEntry)? in
                 guard let original = table[source] else { throw WASIAbi.Errno.EBADF }
                 guard source != target else { return nil }

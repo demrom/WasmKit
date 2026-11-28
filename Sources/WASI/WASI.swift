@@ -1596,6 +1596,21 @@ final class WASIImplementation: Sendable {
         fsRightsInheriting: WASIAbi.Rights,
         fdflags: WASIAbi.Fdflags
     ) throws -> WASIAbi.Fd {
+        if dirFd == FdTable.processDirectorySlot {
+            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+            guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            guard let cwd = fdTable.withLock({ $0.processDirectory }) else { throw WASIAbi.Errno.EBADF }
+            guard let host = fileSystem as? HostFileSystem else { throw WASIAbi.Errno.ENOTSUP }
+            // Keep the directory alive without locking the table over open.
+            return try withExtendedLifetime(cwd) {
+                try host.openAt(
+                    dirFd: cwd.entry, path: path, oflags: oflags, fsRightsBase: fsRightsBase,
+                    fdflags: fdflags, symlinkFollow: dirFlags.contains(.SYMLINK_FOLLOW)
+                ) { entry in
+                    try fdTable.withLock { try $0.push(entry) }
+                }
+            }
+        }
         #if os(iOS)
             if let host = fileSystem as? HostFileSystem, host.opensOnSingleCommandThread {
                 // Like fd_read, borrow the directory from this invocation's table

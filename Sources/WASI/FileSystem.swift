@@ -153,6 +153,9 @@ struct FdTable {
     private var map: [WASIAbi.Fd: FdEntry]
     private var nextFd: WASIAbi.Fd
     var closeOnExec: Set<WASIAbi.Fd> = []
+    // Reserved for path operations; no map entry is ever installed here.
+    static let processDirectorySlot = UInt32(Int32.max)
+    var processDirectory: ProcessWorkingDirectory?
 
     init() {
         self.map = [:]
@@ -186,7 +189,7 @@ struct FdTable {
             let fd = self.nextFd
             // Wrapping to find fd again from 0 after overflow
             self.nextFd &+= 1
-            if self.map[fd] != nil {
+            if fd == Self.processDirectorySlot || self.map[fd] != nil {
                 continue
             }
             self.map[fd] = entry
@@ -209,6 +212,7 @@ struct FdTable {
         }
         map = map.filter { $0.value.asEntry().isBorrowed }
         closeOnExec.formIntersection(map.keys)
+        processDirectory = nil
         if let firstError { throw firstError }
     }
 }

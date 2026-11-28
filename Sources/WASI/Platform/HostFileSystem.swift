@@ -87,7 +87,7 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
                     throw WASIAbi.Errno.ENOTDIR
                 }
                 if actualFileType.isDirectory {
-                    return try install(.directory(DirEntry(preopenPath: nil, fd: hostFd)))
+                    return try install(.directory(DirEntry(preopenPath: nil, fd: hostFd, confinesPaths: directory.confinesPaths)))
                 }
                 return try install(.file(RegularFileEntry(fd: hostFd, accessMode: accessMode)))
             } catch {

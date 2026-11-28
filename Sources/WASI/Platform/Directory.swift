@@ -4,6 +4,16 @@ import WasmTypes
 struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
+    var confinesPaths = false
+}
+
+/// Private cwd authority: immutable, shareable with a staged replacement,
+/// and never stored in a guest-visible slot.
+final class ProcessWorkingDirectory: Sendable {
+    let entry: DirEntry
+
+    init(fd: FileDescriptor) { entry = DirEntry(preopenPath: nil, fd: fd, confinesPaths: true) }
+    deinit { try? entry.fd.close() }
 }
 
 extension DirEntry: WASIDir, FdWASIEntry {
@@ -74,32 +84,26 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
-        // A sandboxed command can expose /dev/tty through the root preopen
-        // without opening the /dev directory itself.
-        if usesLegacyTTY(path) {
-            return FileDescriptor(rawValue: 4) // special case for /dev/tty
-        }
-        let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
-        // Preserve a-Shell's cwd-relative files for the root preopen. WASI libc
-        // also strips this preopen's slash from absolute paths; resolve a miss
-        // against its descriptor so creating a new absolute file works too.
-        if preopenPath == "/" && !path.hasPrefix("/") {
-            do {
-                return try FileDescriptor.open(path, mode, options: options, permissions: permissions)
-            } catch let error as WASIAbi.Errno {
-                guard error == .ENOENT else { throw error }
+            if !confinesPaths {
+                // Legacy commands may reach /dev/tty without a /dev preopen.
+                if usesLegacyTTY(path) { return FileDescriptor(rawValue: 4) }
+                let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
+                // wasi-libc strips the root preopen's slash. Legacy root
+                // commands first try the command's process-wide cwd.
+                if preopenPath == "/" && !path.hasPrefix("/") {
+                    do {
+                        return try FileDescriptor.open(path, mode, options: options, permissions: permissions)
+                    } catch let error as WASIAbi.Errno {
+                        guard error == .ENOENT else { throw error }
+                    }
+                }
+                return try fd.open(at: path, mode, options: options, permissions: permissions)
             }
-        }
-        return try fd.open(at: path, mode, options: options, permissions: permissions)
-        #else
-        let newFd = try SandboxPrimitives.openAt(
-            start: self.fd,
-            path: GuestPath(path), mode: mode, options: options,
-            // Use 0o600 open mode as the minimum permission
+        #endif
+        return try SandboxPrimitives.openAt(
+            start: fd, path: GuestPath(path), mode: mode, options: options,
             permissions: .ownerReadWrite
         )
-        return newFd
-        #endif
     }
 
     func setFilestatTimes(
