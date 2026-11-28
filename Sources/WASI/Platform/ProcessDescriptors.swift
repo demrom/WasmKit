@@ -18,12 +18,20 @@ extension WASIBridgeToHost {
         public let slot: UInt32
         public let closeOnExec: Bool
         public let kind: Kind
+        // In-process exec preserves guest rights that may be narrower than
+        // the open description (such as a write-only view of a read/write tty).
+        fileprivate let guestAccess: FileAccessMode?
 
         public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind = .file) {
+            self.init(descriptor: descriptor, slot: slot, closeOnExec: closeOnExec, kind: kind, guestAccess: nil)
+        }
+
+        fileprivate init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind, guestAccess: FileAccessMode?) {
             self.descriptor = descriptor
             self.slot = slot
             self.closeOnExec = closeOnExec
             self.kind = kind
+            self.guestAccess = guestAccess
         }
     }
 
@@ -51,7 +59,9 @@ extension WASIBridgeToHost {
                             let fd: CInt
                             switch item.kind {
                             case .file:
-                                let accessMode = try Self.transferableFileMode(item.descriptor)
+                                let hostAccess = try Self.transferableFileMode(item.descriptor)
+                                let accessMode = item.guestAccess ?? hostAccess
+                                guard hostAccess.isSuperset(of: accessMode) else { throw WASIAbi.Errno.ENOTSUP }
                                 fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
                                 entry = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: accessMode))
                             case .directory(let label):
@@ -89,28 +99,7 @@ extension WASIBridgeToHost {
                 var copies: [InheritedDescriptor] = []
                 defer { for entry in copies { _ = Darwin.close(entry.descriptor) } }
                 try underlying.fdTable.withLock { table in
-                    let slots = table.slots.filter { $0 >= 3 }.sorted()
-                    guard slots.count <= 256 else { throw WASIAbi.Errno.E2BIG }
-                    let sources = try slots.map { slot -> InheritedDescriptor in
-                        guard slot <= UInt32(Int32.max), let entry = table[slot] else { throw WASIAbi.Errno.ENOTSUP }
-                        let fd: CInt
-                        let kind: InheritedDescriptor.Kind
-                        switch entry {
-                        case .file(let file as RegularFileEntry):
-                            fd = file.fd.rawValue
-                            guard try Self.transferableFileMode(fd) == file.accessMode else { throw WASIAbi.Errno.ENOTSUP }
-                            kind = .file
-                        case .directory(let directory as DirEntry):
-                            fd = directory.fd.rawValue
-                            guard try Self.fileType(fd) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
-                            kind = .directory(preopen: directory.preopenPath)
-                        default:
-                            throw WASIAbi.Errno.ENOTSUP
-                        }
-                        return InheritedDescriptor(
-                            descriptor: fd, slot: slot, closeOnExec: table.closeOnExec.contains(slot), kind: kind)
-                    }
-                    for entry in sources {
+                    for entry in try Self.processDescriptorSources(in: table, forExec: false) {
                         let fd = try valueOrErrno { fcntl(entry.descriptor, F_DUPFD_CLOEXEC, 5) }
                         copies.append(InheritedDescriptor(
                             descriptor: fd, slot: entry.slot, closeOnExec: entry.closeOnExec, kind: entry.kind))
@@ -122,6 +111,69 @@ extension WASIBridgeToHost {
             throw WASIAbi.Errno.ENOTSUP
         #endif
     }
+
+    /// Prepare the descriptor table for a new image in the same worker. The
+    /// old image still owns its table and may continue if preparation fails.
+    /// Stdio and preopens are inherited in their exact slots; closed and
+    /// CLOEXEC slots stay vacant. The caller owns and must close the result.
+    @_spi(WASIPlatform) public func makeProcessExecBridge(
+        args: [String], environment: [String: String]
+    ) throws -> WASIBridgeToHost {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                let fs = underlying.fileSystem
+                let replacement = try WASIBridgeToHost(args: args, environment: environment, fileSystem: .custom { fs })
+                do {
+                    // The replacement is private. Copy directly from the locked
+                    // source into it, with no callback or RPC holding either lock.
+                    try underlying.fdTable.withLock { table in
+                        try replacement.installInheritedProcessDescriptors(Self.processDescriptorSources(in: table, forExec: true))
+                    }
+                    return replacement
+                } catch {
+                    try? replacement.close()
+                    throw error
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    #if canImport(Darwin)
+        private static func processDescriptorSources(in table: FdTable, forExec: Bool) throws -> [InheritedDescriptor] {
+            let slots = table.slots.filter { slot in
+                forExec ? !table.closeOnExec.contains(slot) : slot >= 3
+            }.sorted()
+            guard slots.count <= 256 else { throw WASIAbi.Errno.E2BIG }
+            return try slots.map { slot in
+                guard slot <= UInt32(Int32.max), let entry = table[slot] else { throw WASIAbi.Errno.ENOTSUP }
+                let fd: CInt
+                let kind: InheritedDescriptor.Kind
+                let guestAccess: FileAccessMode?
+                switch entry {
+                case .file(let file as any FdWASIFile):
+                    fd = file.fd.rawValue
+                    let hostAccess = try transferableFileMode(fd)
+                    guard forExec ? hostAccess.isSuperset(of: file.accessMode) : hostAccess == file.accessMode else {
+                        throw WASIAbi.Errno.ENOTSUP
+                    }
+                    guestAccess = forExec ? file.accessMode : nil
+                    kind = .file
+                case .directory(let directory as DirEntry):
+                    fd = directory.fd.rawValue
+                    guard try fileType(fd) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
+                    kind = .directory(preopen: directory.preopenPath)
+                    guestAccess = nil
+                default:
+                    throw WASIAbi.Errno.ENOTSUP
+                }
+                return InheritedDescriptor(
+                    descriptor: fd, slot: slot, closeOnExec: table.closeOnExec.contains(slot),
+                    kind: kind, guestAccess: guestAccess)
+            }
+        }
+    #endif
 
     /// Borrow an executable image opened within a built-in guest directory.
     /// The caller resolves the virtual cwd or preopen to a guest slot and
