@@ -171,6 +171,14 @@ public struct Module: Sendable {
     /// their deferred fork form, and imported state are not supported here.
     @_spi(WASIPlatform)
     public func prepareWASICommand(store: Store, imports: Imports = [:]) throws -> Instance {
+        try validateWASICommandShape()
+        return Instance(handle: try instantiateHandle(store: store, imports: imports, eagerCompilation: true), store: store)
+    }
+
+    /// Validate the no-start, function-import-only contract before an embedder
+    /// links an image in its chosen engine. Does not compile or run guest code.
+    @_spi(WASIPlatform)
+    public func validateWASICommandShape() throws {
         guard start == nil, !exports.contains(where: { $0.name == "__ashell_fork_v1_start" }) else {
             throw WasmKitError("A prepared command cannot declare an implicit or deferred core start")
         }
@@ -189,7 +197,6 @@ public struct Module: Sendable {
         }) else {
             throw WasmKitError("A prepared command needs a memory export")
         }
-        return Instance(handle: try instantiateHandle(store: store, imports: imports, eagerCompilation: true), store: store)
     }
 
     /// Returns the type of an exported function, if it exists.
