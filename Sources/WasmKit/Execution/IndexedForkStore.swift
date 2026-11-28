@@ -27,6 +27,114 @@ public struct ForkStoreSnapshot: Sendable {
     fileprivate let tables: [[Int?]]
     fileprivate let emptyData: [Bool]
     fileprivate let emptyElements: [Bool]
+
+    // ASFK v1: magic, u32 version, SHA-256, five u32 sizes (memory bytes,
+    // globals, tables, data and element segments), then globals, tables,
+    // segment flags, and uncompressed memory. All integers are little-endian.
+    // This is the store payload only; the worker envelope authenticates the
+    // image, continuation and job generation separately.
+    private static let wirePrefix: [UInt8] = [0x41, 0x53, 0x46, 0x4b, 1, 0, 0, 0]
+
+    /// Bound the size of an opened payload before reading it in the receiver.
+    @_spi(WASIPlatform)
+    public static var maximumWireSize: Int { 60 + forkMemoryBudget + 19 * forkIndexBudget }
+
+    @_spi(WASIPlatform)
+    public func encode() -> [UInt8] {
+        var bytes = Self.wirePrefix
+        bytes.reserveCapacity(60 + globals.count * 9 + tables.count * 4 + tables.reduce(0) { $0 + 4 * $1.count }
+            + emptyData.count + emptyElements.count + memory.count)
+        func put<T: FixedWidthInteger>(_ value: T) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { bytes.append(contentsOf: $0) }
+        }
+        bytes.append(contentsOf: imageSHA256)
+        for size in [memory.count, globals.count, tables.count, emptyData.count, emptyElements.count] {
+            put(UInt32(size))
+        }
+        for scalar in globals {
+            switch scalar {
+            case .i32(let value): bytes.append(1); put(value)
+            case .i64(let value): bytes.append(2); put(value)
+            }
+        }
+        for table in tables {
+            put(UInt32(table.count))
+            for entry in table { put(entry.map(UInt32.init) ?? UInt32.max) }
+        }
+        for flag in emptyData { bytes.append(flag ? 1 : 0) }
+        for flag in emptyElements { bytes.append(flag ? 1 : 0) }
+        bytes.append(contentsOf: memory)
+        return bytes
+    }
+
+    /// Reject invalid metadata before allocating the destination Store or
+    /// copying the large memory field. The digest must come from the exact
+    /// already-validated executable, not from the snapshot itself.
+    @_spi(WASIPlatform)
+    public static func decode(_ bytes: [UInt8], imageSHA256: [UInt8]) throws -> ForkStoreSnapshot {
+        let malformed = WasmKitError("Malformed indexed fork snapshot")
+        guard bytes.count <= maximumWireSize, imageSHA256.count == 32 else { throw malformed }
+        var input = WireInput(bytes: bytes)
+        guard try input.take(wirePrefix.count).elementsEqual(wirePrefix) else { throw malformed }
+        guard try input.take(32).elementsEqual(imageSHA256) else { throw WasmKitError("Indexed fork image identity mismatch") }
+        let memoryCount = try input.count(limit: forkMemoryBudget)
+        guard memoryCount % MemoryEntity.pageSize == 0 else { throw malformed }
+        let globalCount = try input.count(limit: forkIndexBudget)
+        let tableCount = try input.count(limit: forkIndexBudget)
+        let dataCount = try input.count(limit: forkIndexBudget)
+        let elementCount = try input.count(limit: forkIndexBudget)
+        guard input.remaining >= memoryCount + globalCount * 5 + tableCount * 4 + dataCount + elementCount else {
+            throw malformed
+        }
+        let globals = try (0..<globalCount).map { _ -> Scalar in
+            switch try input.read(UInt8.self) {
+            case 1: return .i32(try input.read(UInt32.self))
+            case 2: return .i64(try input.read(UInt64.self))
+            default: throw malformed
+            }
+        }
+        var tableSpace = forkIndexBudget
+        let tables = try (0..<tableCount).map { _ -> [Int?] in
+            let entries = try input.count(limit: tableSpace)
+            tableSpace -= entries
+            guard input.remaining >= entries * 4 + memoryCount else { throw malformed }
+            return try (0..<entries).map { _ -> Int? in
+                let index = try input.read(UInt32.self)
+                if index == UInt32.max { return nil }
+                guard index < forkIndexBudget else { throw malformed }
+                return Int(index)
+            }
+        }
+        let availability = try input.take(dataCount + elementCount)
+        guard availability.allSatisfy({ $0 <= 1 }), input.remaining == memoryCount else { throw malformed }
+        return ForkStoreSnapshot(imageSHA256: imageSHA256, memory: Array(try input.take(memoryCount)), globals: globals,
+            tables: tables, emptyData: availability.prefix(dataCount).map { $0 == 1 },
+            emptyElements: availability.suffix(elementCount).map { $0 == 1 })
+    }
+
+    private struct WireInput {
+        let bytes: [UInt8]
+        private(set) var offset = 0
+        var remaining: Int { bytes.count - offset }
+
+        mutating func take(_ length: Int) throws -> ArraySlice<UInt8> {
+            guard length <= remaining else { throw WasmKitError("Truncated indexed fork snapshot") }
+            let start = offset
+            offset += length
+            return bytes[start..<offset]
+        }
+
+        mutating func read<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+            try take(MemoryLayout<T>.size).withUnsafeBytes { T(littleEndian: $0.loadUnaligned(as: type)) }
+        }
+
+        mutating func count(limit: Int) throws -> Int {
+            let value = try read(UInt32.self)
+            guard value <= limit else { throw WasmKitError("Indexed fork snapshot exceeds its limit") }
+            return Int(value)
+        }
+    }
 }
 
 extension Instance {

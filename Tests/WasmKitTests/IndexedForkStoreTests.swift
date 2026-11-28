@@ -41,8 +41,10 @@ import WAT
         try #require(parent.exports[function: "__ashell_fork_v1_start"]).invoke()
         try #require(parent.exports[function: "seed"]).invoke()
         let snapshot = try parent.captureIndexedForkStore(imageSHA256: imageDigest)
+        let wire = snapshot.encode()
+        let restored = try ForkStoreSnapshot.decode(wire, imageSHA256: imageDigest)
         let childStore = Store(engine: Engine())
-        let child = try module.restoreIndexedForkStore(snapshot, imageSHA256: imageDigest,
+        let child = try module.restoreIndexedForkStore(restored, imageSHA256: imageDigest,
                                                        store: childStore, imports: imports(childStore))
         #expect(startupCalls == 1)
         let parentTable = try #require(parent.exports[table: "table"])
@@ -93,11 +95,44 @@ import WAT
         let parent = try module.instantiate(store: Store(engine: Engine()))
         try #require(parent.exports[function: "seed"]).invoke()
         let snapshot = try parent.captureIndexedForkStore(imageSHA256: digest)
-        let child = try module.restoreIndexedForkStore(snapshot, imageSHA256: digest, store: Store(engine: Engine()))
+        let restored = try ForkStoreSnapshot.decode(snapshot.encode(), imageSHA256: digest)
+        let child = try module.restoreIndexedForkStore(restored, imageSHA256: digest, store: Store(engine: Engine()))
         #expect(try #require(child.exports[function: "kept"]).invoke() == [.i32(82), .i32(59)])
         for name in ["bytesDropped", "functionDropped"] {
             let useDropped = try #require(child.exports[function: name])
             #expect(throws: Trap.self) { _ = try useDropped.invoke() }
+        }
+    }
+
+    @Test func wireRejectsCorruptSnapshotBeforeRestore() throws {
+        let image = try parseWasm(bytes: wat2wasm("""
+            (module (memory (export "memory") (export "__ashell_fork_v1_memory") 1)
+              (global (mut i32) (i32.const 0)) (table 1 funcref) (data "W"))
+            """))
+        let digest = [UInt8](repeating: 0x6f, count: 32)
+        let parent = try image.instantiate(store: Store(engine: Engine()))
+        let wire = try parent.captureIndexedForkStore(imageSHA256: digest).encode()
+        #expect(wire.prefix(8) == [0x41, 0x53, 0x46, 0x4b, 1, 0, 0, 0])
+        #expect(throws: WasmKitError.self) { _ = try ForkStoreSnapshot.decode(wire, imageSHA256: []) }
+        #expect(throws: WasmKitError.self) {
+            _ = try ForkStoreSnapshot.decode(wire, imageSHA256: [UInt8](repeating: 0, count: 32))
+        }
+        for prefix in [0, 7, 39, 40, 44, 60, wire.count - 1] {
+            #expect(throws: WasmKitError.self) {
+                _ = try ForkStoreSnapshot.decode(Array(wire.prefix(prefix)), imageSHA256: digest)
+            }
+        }
+        #expect(throws: WasmKitError.self) { _ = try ForkStoreSnapshot.decode(wire + [0], imageSHA256: digest) }
+        let malformedFields: [(Int, [UInt8])] = [
+            (4, [2]), (40, [1, 0, 1, 0]), (40, [0, 0, 1, 2]), (44, [1, 0, 1, 0]),
+            (60, [7]), (65, [1, 0, 1, 0]), (69, [0, 0, 1, 0]), (73, [2]),
+        ]
+        for (field, bytes) in malformedFields {
+            var malformed = wire
+            malformed.replaceSubrange(field..<field + bytes.count, with: bytes)
+            #expect(throws: WasmKitError.self) {
+                _ = try ForkStoreSnapshot.decode(malformed, imageSHA256: digest)
+            }
         }
     }
 
