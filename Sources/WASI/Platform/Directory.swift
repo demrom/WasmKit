@@ -251,6 +251,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func attributes(path: String, symlinkFollow: Bool) throws -> WASIAbi.Filestat {
+        if confinesPaths && symlinkFollow {
+            return try WASIAbi.Filestat(stat: SandboxPrimitives.followAttributesAt(start: fd, path: path))
+        }
         var options: FileDescriptor.AtOptions = []
         if !symlinkFollow {
             options.insert(.noFollow)

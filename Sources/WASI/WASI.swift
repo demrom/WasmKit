@@ -1038,7 +1038,8 @@ final class WASIImplementation: Sendable {
             return WASIAbi.FdStat(
                 fsFileType: .DIRECTORY, fsFlags: [],
                 fsRightsBase: [.PATH_OPEN, .PATH_CREATE_DIRECTORY, .PATH_REMOVE_DIRECTORY, .PATH_READLINK,
-                               .PATH_RENAME_SOURCE, .PATH_RENAME_TARGET, .PATH_SYMLINK, .PATH_UNLINK_FILE],
+                               .PATH_RENAME_SOURCE, .PATH_RENAME_TARGET, .PATH_SYMLINK, .PATH_UNLINK_FILE,
+                               .PATH_FILESTAT_GET],
                 fsRightsInheriting: .DIRECTORY_INHERITING_RIGHTS
             )
         }
@@ -1516,7 +1517,9 @@ final class WASIImplementation: Sendable {
     func path_filestat_get(
         dirFd: WASIAbi.Fd, flags: WASIAbi.LookupFlags, path: String
     ) throws -> WASIAbi.Filestat {
-        try requireOrdinaryPathSlots(dirFd)
+        if dirFd == FdTable.processDirectorySlot {
+            return try withPinnedPath(path) { try $0.attributes(path: path, symlinkFollow: flags.contains(.SYMLINK_FOLLOW)) }
+        }
         NSLog("WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
         #if os(iOS)
         // a-Shell: call stat directly, convert into fileStat structure

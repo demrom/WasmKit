@@ -151,10 +151,7 @@ struct PathResolution {
         self.components.append(contentsOf: linkPath.components.reversed())
     }
 
-    mutating func resolve() throws -> FileDescriptor {
-        var resultFd: FileDescriptor? = nil
-        defer { cleanup(keeping: resultFd) }
-
+    private mutating func walk(readAttributes: Bool) throws -> FileDescriptor.Attributes? {
         if path.isAbsolute {
             // POSIX openat(2) interprets absolute path ignoring base directory fd
             // but it leads sandbox-escaping, so reject absolute path here.
@@ -167,9 +164,36 @@ struct PathResolution {
                 break  // no-op
             case .parentDirectory:
                 try parentDirectory()
-            case .regular(let name): try regular(component: name)
+            case .regular(let name):
+                if readAttributes && components.isEmpty {
+                    // Never let fstatat follow the final link. If it is a link,
+                    // resolve its text under the same confined walk. A racing
+                    // replacement cannot turn this into an ambient lookup.
+                    let attrs = try baseFd.attributes(at: name, options: [.noFollow])
+                    if attrs.fileType.isSymlink {
+                        try symlink(component: name)
+                    } else {
+                        if options.contains(.directory), !attrs.fileType.isDirectory { throw WASIAbi.Errno.ENOTDIR }
+                        return attrs
+                    }
+                } else {
+                    try regular(component: name)
+                }
             }
         }
+        return nil
+    }
+
+    mutating func resolveAttributes() throws -> FileDescriptor.Attributes {
+        defer { cleanup(keeping: nil) }
+        if let attrs = try walk(readAttributes: true) { return attrs }
+        return try baseFd.attributes()
+    }
+
+    mutating func resolve() throws -> FileDescriptor {
+        var resultFd: FileDescriptor? = nil
+        defer { cleanup(keeping: resultFd) }
+        _ = try walk(readAttributes: false)
 
         // If the path resolved without opening any new fd (e.g. "."),
         // dup to avoid returning an aliased fd to the caller.
@@ -183,6 +207,14 @@ struct PathResolution {
 }
 
 extension SandboxPrimitives {
+    static func followAttributesAt(start: FileDescriptor, path: String) throws -> FileDescriptor.Attributes {
+        var resolution = PathResolution(
+            baseDirFd: start, mode: .readOnly, options: path.hasSuffix("/") ? [.directory] : [],
+            permissions: [], path: GuestPath(path)
+        )
+        return try resolution.resolveAttributes()
+    }
+
     static func openAt(
         start startFd: FileDescriptor,
         path: GuestPath,
