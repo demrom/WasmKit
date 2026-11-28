@@ -1,0 +1,69 @@
+#if canImport(Darwin) && FileSystem
+    import Darwin
+    import Foundation
+    import Testing
+
+    @_spi(WASIPlatform) import WASI
+
+    @Suite struct ProcessExecutableTests {
+        @Test func imageIsOpenedRelativeToTheLiveGuestDirectory() throws {
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let advertised = base.appendingPathComponent("cwd", isDirectory: true)
+            let moved = base.appendingPathComponent("renamed", isDirectory: true)
+            try fm.createDirectory(at: advertised, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+
+            func writeImage(_ path: URL, _ payload: UInt8, mode: mode_t = 0o700) throws {
+                try Data([payload]).write(to: path)
+                try #require(chmod(path.path, mode) == 0)
+            }
+            try writeImage(advertised.appendingPathComponent("image"), 82)
+            try writeImage(advertised.appendingPathComponent("no-execute"), 69, mode: 0o600)
+            try writeImage(base.appendingPathComponent("outside"), 88)
+            try fm.createSymbolicLink(atPath: advertised.appendingPathComponent("inside-link").path, withDestinationPath: "image")
+            try fm.createSymbolicLink(atPath: advertised.appendingPathComponent("outside-link").path, withDestinationPath: "../outside")
+            let cwd = open(advertised.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(cwd >= 0)
+            defer { _ = Darwin.close(cwd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host().withStdio())
+            try bridge.runAndClose { bridge in
+                try bridge.installInheritedProcessDescriptors([
+                    .init(descriptor: cwd, slot: 50, closeOnExec: false, kind: .directory(preopen: nil)),
+                ])
+                try fm.moveItem(at: advertised, to: moved)
+                try fm.createDirectory(at: advertised, withIntermediateDirectories: false)
+                try writeImage(advertised.appendingPathComponent("image"), 88)
+
+                for (slot, path, error): (UInt32, String, WASIAbi.Errno) in [
+                    (50, "absent", .ENOENT),
+                    (50, "no-execute", .EACCES),
+                    (50, ".", .EACCES),
+                    (50, "image/", .ENOTDIR),
+                    (50, "../outside", .EPERM),
+                    (50, "outside-link", .EPERM),
+                    (50, advertised.appendingPathComponent("image").path, .EPERM),
+                    (50, "image\0suffix", .EINVAL),
+                    (51, "image", .EBADF),
+                    (1, "image", .ENOTDIR),
+                ] {
+                    #expect(throws: error) { try bridge.withProcessExecutable(directory: slot, path: path) { _ in } }
+                }
+
+                try bridge.withProcessExecutable(directory: 50, path: "inside-link") { executable in
+                    let original = moved.appendingPathComponent("image")
+                    try fm.removeItem(at: original)
+                    try writeImage(original, 89)
+                    var byte: UInt8 = 0
+                    #expect(Darwin.read(executable, &byte, 1) == 1)
+                    #expect(byte == 82)
+                }
+                try bridge.withProcessExecutable(directory: 50, path: "image") { executable in
+                    var byte: UInt8 = 0
+                    #expect(Darwin.read(executable, &byte, 1) == 1)
+                    #expect(byte == 89)
+                }
+            }
+        }
+    }
+#endif

@@ -123,6 +123,47 @@ extension WASIBridgeToHost {
         #endif
     }
 
+    /// Borrow an executable image opened within a built-in guest directory.
+    /// The caller resolves the virtual cwd or preopen to a guest slot and
+    /// supplies a relative path. Lookup never consults the host cwd. The image
+    /// must be a regular file marked executable; format validation belongs to
+    /// the caller, which must read this descriptor instead of reopening a path.
+    @_spi(WASIPlatform) public func withProcessExecutable<Result>(
+        directory slot: UInt32, path: String, _ body: (CInt) throws -> Result
+    ) throws -> Result {
+        #if canImport(Darwin) && FileSystem
+            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+            guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            return try withDescriptorTransfer {
+                let directory = try underlying.fdTable.withLock { table in
+                    guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                    guard case .directory(let directory) = entry else { throw WASIAbi.Errno.ENOTDIR }
+                    guard let builtin = directory as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+                    return try valueOrErrno { fcntl(builtin.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                }
+                defer { _ = Darwin.close(directory) }
+                // Do not enter the legacy iOS path_open fallback through the
+                // process-wide cwd. Nonblocking prevents a FIFO from hanging
+                // admission before we can inspect the opened file's type.
+                var options: FileDescriptor.OpenOptions = [.nonBlocking]
+                if path.hasSuffix("/") { options.insert(.directory) }
+                let fd = try SandboxPrimitives.openAt(
+                    start: FileDescriptor(rawValue: directory), path: GuestPath(path),
+                    mode: .readOnly, options: options, permissions: [])
+                defer { try? fd.close() }
+                var attributes = stat()
+                try valueOrErrno { Darwin.fstat(fd.rawValue, &attributes) }
+                guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
+                    throw WASIAbi.Errno.EACCES
+                }
+                try valueOrErrno { fcntl(fd.rawValue, F_SETFD, FD_CLOEXEC) }
+                return try body(fd.rawValue)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     #if canImport(Darwin)
         private static func fileType(_ fd: CInt) throws -> mode_t {
             var attributes = stat()
