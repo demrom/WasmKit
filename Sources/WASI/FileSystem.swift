@@ -169,6 +169,8 @@ struct FdTable {
         }
     }
 
+    var slots: Dictionary<WASIAbi.Fd, FdEntry>.Keys { map.keys }
+
     /// Whether another descriptor can be installed, i.e. the table is below capacity.
     var hasCapacity: Bool {
         map.count < WASIAbi.Fd.max

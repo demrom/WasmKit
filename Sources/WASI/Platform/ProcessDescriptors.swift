@@ -8,9 +8,9 @@ extension WASIBridgeToHost {
     /// An open native description projected into the guest descriptor namespace.
     /// The embedder keeps ownership of the incoming host descriptor.
     @_spi(WASIPlatform) public struct InheritedDescriptor: Sendable {
-        let descriptor: CInt
-        let slot: UInt32
-        let closeOnExec: Bool
+        public let descriptor: CInt
+        public let slot: UInt32
+        public let closeOnExec: Bool
 
         public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool) {
             self.descriptor = descriptor
@@ -35,20 +35,7 @@ extension WASIBridgeToHost {
                                 throw WASIAbi.Errno.EINVAL
                             }
                             guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
-                            var attributes = stat()
-                            try valueOrErrno { Darwin.fstat(item.descriptor, &attributes) }
-                            switch attributes.st_mode & S_IFMT {
-                            case S_IFREG, S_IFCHR, S_IFIFO: break
-                            default: throw WASIAbi.Errno.ENOTSUP
-                            }
-                            let flags = try valueOrErrno { fcntl(item.descriptor, F_GETFL) }
-                            let accessMode: FileAccessMode
-                            switch flags & O_ACCMODE {
-                            case O_RDONLY: accessMode = .read
-                            case O_WRONLY: accessMode = .write
-                            case O_RDWR: accessMode = [.read, .write]
-                            default: throw WASIAbi.Errno.ENOTSUP
-                            }
+                            let accessMode = try Self.transferableFileMode(item.descriptor)
                             let fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
                             prepared.append((item.slot, RegularFileEntry(
                                 fd: FileDescriptor(rawValue: fd), accessMode: accessMode), item.closeOnExec))
@@ -67,6 +54,59 @@ extension WASIBridgeToHost {
             throw WASIAbi.Errno.ENOTSUP
         #endif
     }
+
+    /// Borrow one coherent snapshot of every extra slot for synchronous handoff.
+    /// Descriptors are valid only during `body`. No table lock is held there.
+    /// The embedder must use its cancellation-safe command boundary around `body`.
+    /// Directory preopens and other capabilities not representable on this wire
+    /// are refused, not dropped or reconstructed from paths.
+    @_spi(WASIPlatform) public func withExtraProcessDescriptors<Result>(
+        _ body: ([InheritedDescriptor]) throws -> Result
+    ) throws -> Result {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                var copies: [InheritedDescriptor] = []
+                defer { for entry in copies { _ = Darwin.close(entry.descriptor) } }
+                try underlying.fdTable.withLock { table in
+                    let slots = table.slots.filter { $0 >= 3 }.sorted()
+                    guard slots.count <= 256 else { throw WASIAbi.Errno.E2BIG }
+                    let sources = try slots.map { slot -> InheritedDescriptor in
+                        guard slot <= UInt32(Int32.max),
+                            let file = table[slot]?.asFile() as? RegularFileEntry,
+                            try Self.transferableFileMode(file.fd.rawValue) == file.accessMode
+                        else { throw WASIAbi.Errno.ENOTSUP }
+                        return InheritedDescriptor(
+                            descriptor: file.fd.rawValue, slot: slot, closeOnExec: table.closeOnExec.contains(slot))
+                    }
+                    for entry in sources {
+                        let fd = try valueOrErrno { fcntl(entry.descriptor, F_DUPFD_CLOEXEC, 5) }
+                        copies.append(InheritedDescriptor(descriptor: fd, slot: entry.slot, closeOnExec: entry.closeOnExec))
+                    }
+                }
+                return try body(copies)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    #if canImport(Darwin)
+        private static func transferableFileMode(_ fd: CInt) throws -> FileAccessMode {
+            var attributes = stat()
+            try valueOrErrno { Darwin.fstat(fd, &attributes) }
+            switch attributes.st_mode & S_IFMT {
+            case S_IFREG, S_IFCHR, S_IFIFO: break
+            default: throw WASIAbi.Errno.ENOTSUP
+            }
+            let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
+            switch flags & O_ACCMODE {
+            case O_RDONLY: return .read
+            case O_WRONLY: return .write
+            case O_RDWR: return [.read, .write]
+            default: throw WASIAbi.Errno.ENOTSUP
+            }
+        }
+    #endif
 
     /// Internal process metadata, independent of Preview 1 fdstat flags.
     @_spi(WASIPlatform) public func processCloseOnExec(_ slot: UInt32) throws -> Bool {
