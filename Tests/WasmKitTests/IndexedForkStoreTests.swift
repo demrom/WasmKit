@@ -43,6 +43,12 @@ import WAT
         let snapshot = try parent.captureIndexedForkStore(imageSHA256: imageDigest)
         let wire = snapshot.encode()
         let restored = try ForkStoreSnapshot.decode(wire, imageSHA256: imageDigest)
+        try module.validateIndexedForkProjection()
+        restored.withProjection { memory, globals, tables in
+            #expect(memory.count == 131072 && memory[65536] == 82)
+            #expect(globals == [.i32(23), .i64(9007199254740993)])
+            #expect(tables == [[1, nil, 2]])
+        }
         let childStore = Store(engine: Engine())
         let child = try module.restoreIndexedForkStore(restored, imageSHA256: imageDigest,
                                                        store: childStore, imports: imports(childStore))
@@ -91,6 +97,7 @@ import WAT
               (func (export "functionDropped")
                 i32.const 0 i32.const 0 i32.const 1 table.init $dropFunction))
             """))
+        #expect(throws: WasmKitError.self) { try module.validateIndexedForkProjection() }
         let digest = [UInt8](repeating: 0x52, count: 32)
         let parent = try module.instantiate(store: Store(engine: Engine()))
         try #require(parent.exports[function: "seed"]).invoke()

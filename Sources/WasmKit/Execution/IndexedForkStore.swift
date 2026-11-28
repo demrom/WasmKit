@@ -113,6 +113,13 @@ public struct ForkStoreSnapshot: Sendable {
             emptyElements: availability.suffix(elementCount).map { $0 == 1 })
     }
 
+    /// Borrow decoded state for a second engine. The module must separately
+    /// pass `validateIndexedForkProjection()` before restoring the state.
+    @_spi(WASIPlatform)
+    public func withProjection<Result>(_ body: (UnsafeRawBufferPointer, [Value], [[Int?]]) throws -> Result) rethrows -> Result {
+        try memory.withUnsafeBytes { try body($0, globals.map(\.value), tables) }
+    }
+
     /// Check the Binaryen wasm32 rewind header without executing guest code.
     /// The framed stack is bounded to the packaging profile's 64 KiB buffer.
     @_spi(WASIPlatform)
@@ -280,6 +287,17 @@ extension Module {
             }
         }
         return child
+    }
+
+    /// The initial packaging profile has no passive segments. Reject them
+    /// in engines that cannot restore segment availability without guest code.
+    @_spi(WASIPlatform)
+    public func validateIndexedForkProjection() throws {
+        guard start == nil, importsAreFunctionsOnly,
+              data.allSatisfy({ if case .passive = $0 { return false }; return true }),
+              elements.allSatisfy({ if case .passive = $0.mode { return false }; return true }) else {
+            throw WasmKitError("Indexed projection cannot restore implicit start, imported state or passive segments")
+        }
     }
 
     private var importsAreFunctionsOnly: Bool {
