@@ -6,8 +6,11 @@ import Foundation
 /// This implementation provides access to actual files and directories on the host system.
 final class HostFileSystem: FileSystemImplementation, Sendable {
 
+    let opensOnSingleCommandThread: Bool
+
     /// Creates a new host file system.
-    init() {
+    init(opensOnSingleCommandThread: Bool = false) {
+        self.opensOnSingleCommandThread = opensOnSingleCommandThread
     }
 
     // MARK: - FileSystemImplementation (WASI API)
@@ -40,6 +43,22 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
         fdflags: WASIAbi.Fdflags,
         symlinkFollow: Bool
     ) throws -> FdEntry {
+        try openAt(
+            dirFd: dirFd, path: path, oflags: oflags, fsRightsBase: fsRightsBase,
+            fdflags: fdflags, symlinkFollow: symlinkFollow, install: { $0 }
+        )
+    }
+
+    /// Open interruptibly, then transfer the new descriptor or close it before cancellation resumes.
+    func openAt<Result>(
+        dirFd: any WASIDir,
+        path: String,
+        oflags: WASIAbi.Oflags,
+        fsRightsBase: WASIAbi.Rights,
+        fdflags: WASIAbi.Fdflags,
+        symlinkFollow: Bool,
+        install: (FdEntry) throws -> Result
+    ) throws -> Result {
         var accessMode: FileAccessMode = []
         if fsRightsBase.contains(.FD_READ) {
             NSLog("WK openAt, adding accesMode to .read")
@@ -50,10 +69,10 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
             accessMode.insert(.write)
         }
 
-        guard let dirFd = dirFd as? DirEntry else {
+        guard let directory = dirFd as? DirEntry else {
             throw WASIAbi.Errno.EBADF
         }
-        let hostFd = try dirFd.openFile(
+        let hostFd = try directory.openFile(
             symlinkFollow: symlinkFollow,
             path: path,
             oflags: oflags,
@@ -61,15 +80,22 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
             fdflags: fdflags
         )
 
-        let actualFileType = try hostFd.attributes().fileType
-        if oflags.contains(.DIRECTORY), !actualFileType.isDirectory {
-            throw WASIAbi.Errno.ENOTDIR
-        }
-
-        if actualFileType.isDirectory {
-            return .directory(DirEntry(preopenPath: nil, fd: hostFd))
-        } else {
-            return .file(RegularFileEntry(fd: hostFd, accessMode: accessMode))
+        return try withDescriptorTransfer {
+            do {
+                let actualFileType = try hostFd.attributes().fileType
+                if oflags.contains(.DIRECTORY), !actualFileType.isDirectory {
+                    throw WASIAbi.Errno.ENOTDIR
+                }
+                if actualFileType.isDirectory {
+                    return try install(.directory(DirEntry(preopenPath: nil, fd: hostFd)))
+                }
+                return try install(.file(RegularFileEntry(fd: hostFd, accessMode: accessMode)))
+            } catch {
+                #if os(iOS)
+                    if directory.usesLegacyTTY(path) { throw error } // Borrowed /dev/tty.
+                #endif
+                throw CleanupFailure.preserving(error, cleanup: hostFd.close)
+            }
         }
     }
 

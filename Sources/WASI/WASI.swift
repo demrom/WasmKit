@@ -998,24 +998,26 @@ final class WASIImplementation: Sendable {
 
     /// Close a file descriptor.
     func fd_close(fd: WASIAbi.Fd) throws {
-        NSLog("WK fd_close (internal): \(fd)")
-        let entry = try fdTable.withLock { table -> FdEntry in
-            guard let entry = table[fd] else {
-                throw WASIAbi.Errno.EBADF
+        try withDescriptorTransfer {
+            NSLog("WK fd_close (internal): \(fd)")
+            let entry = try fdTable.withLock { table -> FdEntry in
+                guard let entry = table[fd] else {
+                    throw WASIAbi.Errno.EBADF
+                }
+                table[fd] = nil
+                return entry
             }
-            table[fd] = nil
-            return entry
+            NSLog("WK fd_close (internal): \(entry)")
+            // A borrowed entry (e.g. process stdio) wraps a resource the embedder
+            // owns and outlives the guest: the descriptor leaves the guest's table,
+            // but the resource behind it stays open.
+            let closingEntry = entry.asEntry()
+            guard !closingEntry.isBorrowed else { return }
+            #if os(iOS)
+                if closingEntry.hostFileDescriptor == 4 { return } // Do not close /dev/tty.
+            #endif
+            try closingEntry.close()
         }
-        NSLog("WK fd_close (internal): \(entry)")
-        // A borrowed entry (e.g. process stdio) wraps a resource the embedder
-        // owns and outlives the guest: the descriptor leaves the guest's table,
-        // but the resource behind it stays open.
-        let closingEntry = entry.asEntry()
-        guard !closingEntry.isBorrowed else { return }
-        #if os(iOS)
-        if (closingEntry.hostFileDescriptor == 4) { return } // Do not close /dev/tty
-        #endif
-        try closingEntry.close()
     }
 
     /// Synchronize the data of a file to disk.
@@ -1197,10 +1199,8 @@ final class WASIImplementation: Sendable {
             guard case .directory(let entry) = table[fd],
                 let preopenPath = entry.preopenPath
             else {
-                NSLog("WK fd_prestat_get: throwing EBADF, entry is not a directory")
                 throw WASIAbi.Errno.EBADF
             }
-            NSLog("WK fd_prestat_get: found preopenPath \(preopenPath)")
             return preopenPath
         }
         NSLog("WK fd_prestat_get: calling PrestatDir")
@@ -1215,10 +1215,8 @@ final class WASIImplementation: Sendable {
             guard case .directory(let entry) = table[fd],
                 let preopenPath = entry.preopenPath
             else {
-                NSLog("WK fd_prestat_dir_name (2) throwing EBADF")
                 throw WASIAbi.Errno.EBADF
             }
-            NSLog("WK fd_prestat_dir_name (2): found preopenPath \(String(preopenPath))")
             return preopenPath
         }
 
@@ -1366,7 +1364,6 @@ final class WASIImplementation: Sendable {
 
         let dirEntry = try fdTable.withLock { table -> any WASIDir in
             guard case .directory(let dirEntry) = table[fd] else {
-                NSLog("WK fd_readdir: unknown directory")
                 throw WASIAbi.Errno.EBADF
             }
             return dirEntry
@@ -1376,24 +1373,28 @@ final class WASIImplementation: Sendable {
 
     /// Atomically replace a file descriptor by renumbering another file descriptor.
     func fd_renumber(fd: WASIAbi.Fd, to toFd: WASIAbi.Fd) throws {
-        let toClose = try fdTable.withLock { table -> FdEntry? in
-            guard let entry = table[fd] else {
-                throw WASIAbi.Errno.EBADF
+        try withDescriptorTransfer {
+            let toClose = try fdTable.withLock { table -> FdEntry? in
+                guard let entry = table[fd] else {
+                    throw WASIAbi.Errno.EBADF
+                }
+                guard let toEntry = table[toFd] else {
+                    throw WASIAbi.Errno.EBADF
+                }
+                // Renumbering a descriptor onto itself leaves it in place; clearing
+                // the source would otherwise destroy the entry it just installed.
+                guard fd != toFd else { return nil }
+                table[toFd] = entry
+                table[fd] = nil
+                return toEntry
             }
-            guard let toEntry = table[toFd] else {
-                throw WASIAbi.Errno.EBADF
-            }
-            // Renumbering a descriptor onto itself leaves it in place; clearing
-            // the source would otherwise destroy the entry it just installed.
-            guard fd != toFd else { return nil }
-            table[toFd] = entry
-            table[fd] = nil
-            return toEntry
+            // A borrowed resource is left open, as in `fd_close`.
+            guard let closingEntry = toClose?.asEntry(), !closingEntry.isBorrowed else { return }
+            #if os(iOS)
+                if closingEntry.hostFileDescriptor == 4 { return } // Do not close /dev/tty.
+            #endif
+            try closingEntry.close()
         }
-        // The displaced entry may be borrowed, in which case it is dropped from
-        // the table but its resource is left open, as in `fd_close`.
-        guard let closingEntry = toClose?.asEntry(), !closingEntry.isBorrowed else { return }
-        try closingEntry.close()
     }
 
     /// Move the offset of a file descriptor.
@@ -1584,10 +1585,9 @@ final class WASIImplementation: Sendable {
 
     /// Open a file or directory.
     ///
-    /// Lookup, open, and push share one `fdTable` lock scope: the new entry holds
-    /// non-Sendable existentials, so it must be built inside the closure to satisfy
-    /// the lock's `sending` requirement. A full table is rejected before the open,
-    /// so a successful open is never orphaned by a failing install.
+    /// Shared bridges serialize lookup, open, and push so the directory cannot
+    /// close or the table fill during an open. The single-threaded iOS command
+    /// bridge instead rolls back a failed install, leaving a blocking open interruptible.
     func path_open(
         dirFd: WASIAbi.Fd,
         dirFlags: WASIAbi.LookupFlags,
@@ -1597,7 +1597,24 @@ final class WASIImplementation: Sendable {
         fsRightsInheriting: WASIAbi.Rights,
         fdflags: WASIAbi.Fdflags
     ) throws -> WASIAbi.Fd {
-        try fdTable.withLock { table in
+        #if os(iOS)
+            if let host = fileSystem as? HostFileSystem, host.opensOnSingleCommandThread {
+                // Like fd_read, borrow the directory from this invocation's table
+                // without holding the lock across a blocking host syscall.
+                let directory = try fdTable.withLock { table -> any WASIDir in
+                    guard case .directory(let entry) = table[dirFd] else { throw WASIAbi.Errno.ENOTDIR }
+                    guard table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                    return entry
+                }
+                return try host.openAt(
+                    dirFd: directory, path: path, oflags: oflags, fsRightsBase: fsRightsBase,
+                    fdflags: fdflags, symlinkFollow: dirFlags.contains(.SYMLINK_FOLLOW)
+                ) { entry in
+                    try fdTable.withLock { try $0.push(entry) }
+                }
+            }
+        #endif
+        return try fdTable.withLock { table in
             NSLog("WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
             guard case .directory(let dirEntry) = table[dirFd] else {
                 throw WASIAbi.Errno.ENOTDIR

@@ -12,6 +12,13 @@ extension DirEntry: WASIDir, FdWASIEntry {
         try SandboxPrimitives.readlinkAt(start: fd, path: path)
     }
 
+    #if os(iOS)
+        func usesLegacyTTY(_ path: String) -> Bool {
+            (preopenPath == "/dev" && path == "tty") ||
+                (preopenPath == "/" && (path == "dev/tty" || path == "/dev/tty"))
+        }
+    #endif
+
     func openFile(
         symlinkFollow: Bool,
         path: String,
@@ -69,8 +76,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
         #if os(iOS)
         // A sandboxed command can expose /dev/tty through the root preopen
         // without opening the /dev directory itself.
-        if (preopenPath == "/dev" && path == "tty") ||
-            (preopenPath == "/" && (path == "dev/tty" || path == "/dev/tty")) {
+        if usesLegacyTTY(path) {
             return FileDescriptor(rawValue: 4) // special case for /dev/tty
         }
         let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)

@@ -52,6 +52,12 @@ public final class WASIBridgeToHost: Sendable {
             return FileSystemOptions(factory: { HostFileSystem() })
         }
 
+        /// Uses an interruptible host open on a single command thread. The embedder
+        /// must not operate on this bridge concurrently with the guest.
+        @_spi(WASIPlatform) public static func hostForCommandThread() -> FileSystemOptions {
+            return FileSystemOptions(factory: { HostFileSystem(opensOnSingleCommandThread: true) })
+        }
+
         /// Creates file system options that use an in-memory file system.
         ///
         /// - Parameter fileSystem: A pre-configured `MemoryFileSystem` instance.
@@ -170,13 +176,15 @@ public final class WASIBridgeToHost: Sendable {
     /// guest-opened files that were not closed by the WASI program).
     /// Borrowed descriptors (e.g. process stdio) are left open.
     public func close() throws {
-        let shouldClose = isClosed.withLock { closed -> Bool in
-            if closed { return false }
-            closed = true
-            return true
+        try withDescriptorTransfer {
+            let shouldClose = isClosed.withLock { closed -> Bool in
+                if closed { return false }
+                closed = true
+                return true
+            }
+            guard shouldClose else { return }
+            try underlying.close()
         }
-        guard shouldClose else { return }
-        try underlying.close()
     }
 
     /// Passes the bridge to `body`, then closes all owned file descriptors

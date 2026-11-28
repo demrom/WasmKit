@@ -1,0 +1,155 @@
+#if canImport(Darwin)
+    import Darwin
+#endif
+
+// The command bridge must mask pthread cancellation through each ownership
+// transfer, including receipt of any returned raw host descriptor.
+extension WASIBridgeToHost {
+    /// An open native description projected into the guest descriptor namespace.
+    /// The embedder keeps ownership of the incoming host descriptor.
+    @_spi(WASIPlatform) public struct InheritedDescriptor: Sendable {
+        let descriptor: CInt
+        let slot: UInt32
+        let closeOnExec: Bool
+
+        public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool) {
+            self.descriptor = descriptor
+            self.slot = slot
+            self.closeOnExec = closeOnExec
+        }
+    }
+
+    /// Duplicate a native FD snapshot into vacant guest slots, atomically.
+    /// This does not reconstruct WASI-specific rights, directory preopens,
+    /// socket resources, or closures belonging to another WASI instance.
+    @_spi(WASIPlatform) public func installInheritedProcessDescriptors(_ inherited: [InheritedDescriptor]) throws {
+        #if canImport(Darwin)
+            guard inherited.count <= 256 else { throw WASIAbi.Errno.E2BIG }
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    var prepared: [(UInt32, RegularFileEntry)] = []
+                    var seen: Set<UInt32> = []
+                    do {
+                        for item in inherited {
+                            guard item.slot <= UInt32(Int32.max), seen.insert(item.slot).inserted else {
+                                throw WASIAbi.Errno.EINVAL
+                            }
+                            guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
+                            var attributes = stat()
+                            try valueOrErrno { Darwin.fstat(item.descriptor, &attributes) }
+                            switch attributes.st_mode & S_IFMT {
+                            case S_IFREG, S_IFCHR, S_IFIFO: break
+                            default: throw WASIAbi.Errno.ENOTSUP
+                            }
+                            let flags = try valueOrErrno { fcntl(item.descriptor, F_GETFL) }
+                            let accessMode: FileAccessMode
+                            switch flags & O_ACCMODE {
+                            case O_RDONLY: accessMode = .read
+                            case O_WRONLY: accessMode = .write
+                            case O_RDWR: accessMode = [.read, .write]
+                            default: throw WASIAbi.Errno.ENOTSUP
+                            }
+                            let fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
+                            prepared.append((item.slot, RegularFileEntry(
+                                fd: FileDescriptor(rawValue: fd), accessMode: accessMode, closeOnExec: item.closeOnExec)))
+                        }
+                    } catch {
+                        for (_, entry) in prepared { _ = Darwin.close(entry.fd.rawValue) }
+                        throw error
+                    }
+                    for (slot, entry) in prepared { table[slot] = .file(entry) }
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Internal process metadata, independent of Preview 1 fdstat flags.
+    @_spi(WASIPlatform) public func processCloseOnExec(_ slot: UInt32) throws -> Bool {
+        try underlying.fdTable.withLock { table in
+            guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+            return (entry.asFile() as? RegularFileEntry)?.closeOnExec ?? false
+        }
+    }
+
+    /// Install the two owned ends of a pipe in the guest's actual Preview 1 table.
+    @_spi(WASIPlatform) public func createProcessPipe() throws -> (read: Int32, write: Int32) {
+        #if canImport(Darwin)
+            try underlying.fdTable.withLock { table in
+                let read = try firstFreeProcessDescriptor(in: table)
+                let write = try firstFreeProcessDescriptor(in: table, excluding: read)
+                var pair: [CInt] = [-1, -1]
+                try valueOrErrno { Darwin.pipe(&pair) }
+                do {
+                    for index in pair.indices {
+                        let fd = pair[index]
+                        // a-Shell's WASI layer reserves host fd 4 for /dev/tty.
+                        if fd < 5 {
+                            pair[index] = try valueOrErrno { fcntl(fd, F_DUPFD_CLOEXEC, 5) }
+                            _ = Darwin.close(fd)
+                        } else {
+                            try valueOrErrno { fcntl(fd, F_SETFD, FD_CLOEXEC) }
+                        }
+                    }
+                    try valueOrErrno { fcntl(pair[1], F_SETNOSIGPIPE, 1) }
+                } catch {
+                    for fd in pair { _ = Darwin.close(fd) }
+                    throw error
+                }
+                table[read] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: pair[0]), accessMode: .read))
+                table[write] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: pair[1]), accessMode: .write))
+                return (Int32(read), Int32(write))
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// POSIX `dup2` in the guest namespace. This never moves or consumes `source`.
+    @_spi(WASIPlatform) public func duplicateProcessDescriptor(_ source: UInt32, to target: UInt32) throws {
+        #if canImport(Darwin)
+            let displaced = try underlying.fdTable.withLock { table -> (any WASIEntry)? in
+                guard let original = table[source] else { throw WASIAbi.Errno.EBADF }
+                guard source != target else { return nil }
+                guard let file = original.asFile() as? any FdWASIFile else { throw WASIAbi.Errno.ENOTSUP }
+                let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                let prior = table[target]?.asEntry()
+                table[target] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode))
+                return prior
+            }
+            // POSIX does not report an error closing the displaced descriptor.
+            if let displaced, !displaced.isBorrowed, displaced.hostFileDescriptor != 4 {
+                try? displaced.close()
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Check whether the guest has a descriptor before applying a spawn action.
+    @_spi(WASIPlatform) public func containsProcessDescriptor(_ descriptor: UInt32) -> Bool {
+        underlying.fdTable.withLock { $0[descriptor] != nil }
+    }
+
+    /// Duplicate a guest file for one child stdio stream. The caller owns the result.
+    @_spi(WASIPlatform) public func duplicateProcessHostDescriptor(_ descriptor: UInt32, writing: Bool) throws -> CInt {
+        #if canImport(Darwin)
+            try underlying.fdTable.withLock { table in
+                guard let entry = table[descriptor] else { throw WASIAbi.Errno.EBADF }
+                guard let file = entry.asFile() as? any FdWASIFile else { throw WASIAbi.Errno.ENOTSUP }
+                guard file.accessMode.contains(writing ? .write : .read) else { throw WASIAbi.Errno.EBADF }
+                return try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    private func firstFreeProcessDescriptor(in table: FdTable, excluding: UInt32? = nil) throws -> UInt32 {
+        for descriptor in 0...UInt32(Int32.max) where descriptor != excluding && table[descriptor] == nil {
+            return descriptor
+        }
+        throw WASIAbi.Errno.EMFILE
+    }
+}
