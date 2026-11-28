@@ -1031,6 +1031,13 @@ final class WASIImplementation: Sendable {
     /// Get the attributes of a file descriptor.
     /// - Parameter fileDescriptor: File descriptor to get attribute.
     func fd_fdstat_get(fileDescriptor: UInt32) throws -> WASIAbi.FdStat {
+        if fileDescriptor == FdTable.processDirectorySlot {
+            // Stock wasi-libc queries inheriting rights before path_open.
+            // This metadata does not install a guest FD or allow fd_close.
+            guard fdTable.withLock({ $0.processDirectory != nil }) else { throw WASIAbi.Errno.EBADF }
+            return WASIAbi.FdStat(fsFileType: .DIRECTORY, fsFlags: [], fsRightsBase: [.PATH_OPEN],
+                                   fsRightsInheriting: .DIRECTORY_INHERITING_RIGHTS)
+        }
         #if os(iOS)
         // a-Shell: make sure standard descriptors appear as a TTY... if they are.
         // ios_isatty handles 0, file(stdin), fileno(thread_stdin)...
@@ -1463,8 +1470,15 @@ final class WASIImplementation: Sendable {
         return try entry.write(vectored: GuestBuffers(iovs: ioVectors, memory: memory))
     }
 
+    /// Paths dispatched through legacy handlers must never consume the private
+    /// cwd selector as a host descriptor or as a request for the host cwd.
+    private func requireOrdinaryPathSlots(_ slots: WASIAbi.Fd...) throws {
+        guard !slots.contains(FdTable.processDirectorySlot) else { throw WASIAbi.Errno.ENOTSUP }
+    }
+
     /// Create a directory.
     func path_create_directory(dirFd: WASIAbi.Fd, path: String) throws {
+        try requireOrdinaryPathSlots(dirFd)
         #if os(iOS)
         var actualPath = path
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
@@ -1484,6 +1498,7 @@ final class WASIImplementation: Sendable {
     func path_filestat_get(
         dirFd: WASIAbi.Fd, flags: WASIAbi.LookupFlags, path: String
     ) throws -> WASIAbi.Filestat {
+        try requireOrdinaryPathSlots(dirFd)
         NSLog("WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
         #if os(iOS)
         // a-Shell: call stat directly, convert into fileStat structure
@@ -1519,6 +1534,7 @@ final class WASIImplementation: Sendable {
         path: String, atim: WASIAbi.Timestamp, mtim: WASIAbi.Timestamp,
         fstFlags: WASIAbi.FstFlags
     ) throws {
+        try requireOrdinaryPathSlots(dirFd)
         NSLog("WK path_filestat_set_times: path= \(path)")
         #if os(iOS)
         // at this point, fd is either the directory file descriptor or AT_FDCWD
@@ -1562,6 +1578,7 @@ final class WASIImplementation: Sendable {
         oldFd: WASIAbi.Fd, oldFlags: WASIAbi.LookupFlags, oldPath: String,
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
+        try requireOrdinaryPathSlots(oldFd, newFd)
         #if os(iOS)
         var actualOldPath = oldPath
         var actualNewPath = newPath
@@ -1654,6 +1671,7 @@ final class WASIImplementation: Sendable {
 
     /// Read the contents of a symbolic link.
     func path_readlink<M: GuestMemory>(fd: WASIAbi.Fd, path: String, buffer: UnsafeGuestBufferPointer<UInt8>, memory: M) throws -> WASIAbi.Size {
+        try requireOrdinaryPathSlots(fd)
         #if os(iOS)
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
         var actualPath = path
@@ -1691,6 +1709,7 @@ final class WASIImplementation: Sendable {
 
     /// Remove a directory.
     func path_remove_directory(dirFd: WASIAbi.Fd, path: String) throws {
+        try requireOrdinaryPathSlots(dirFd)
         #if os(iOS)
         var actualPath = path
         if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
@@ -1710,6 +1729,7 @@ final class WASIImplementation: Sendable {
         oldFd: WASIAbi.Fd, oldPath: String,
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
+        try requireOrdinaryPathSlots(oldFd, newFd)
         #if os(iOS)
         var actualOldPath = oldPath
         var actualNewPath = newPath
@@ -1747,6 +1767,7 @@ final class WASIImplementation: Sendable {
 
     /// Create a symbolic link.
     func path_symlink(oldPath: String, dirFd: WASIAbi.Fd, newPath: String) throws {
+        try requireOrdinaryPathSlots(dirFd)
         #if os(iOS)
         var actualOldPath = oldPath
         var actualNewPath = newPath
@@ -1776,6 +1797,7 @@ final class WASIImplementation: Sendable {
 
     /// Unlink a file.
     func path_unlink_file(dirFd: WASIAbi.Fd, path: String) throws {
+        try requireOrdinaryPathSlots(dirFd)
         #if os(iOS)
         var actualPath = path
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths

@@ -8,6 +8,10 @@ extension WASIBridgeToHost {
     /// A distinguished directory argument for path operations, not an FD slot.
     @_spi(WASIPlatform) public static let processWorkingDirectorySlot = FdTable.processDirectorySlot
 
+    @_spi(WASIPlatform) public var hasProcessWorkingDirectory: Bool {
+        underlying.fdTable.withLock { $0.processDirectory != nil }
+    }
+
     /// Resolve a new confined cwd through an open directory capability. A
     /// failure leaves the previous cwd untouched; closing `slot` has no effect
     /// on the new cwd. `slot` may be the distinguished cwd directory argument.
