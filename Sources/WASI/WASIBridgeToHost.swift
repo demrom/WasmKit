@@ -170,13 +170,15 @@ public final class WASIBridgeToHost: Sendable {
     /// guest-opened files that were not closed by the WASI program).
     /// Borrowed descriptors (e.g. process stdio) are left open.
     public func close() throws {
-        let shouldClose = isClosed.withLock { closed -> Bool in
-            if closed { return false }
-            closed = true
-            return true
+        try withDescriptorTransfer {
+            let shouldClose = isClosed.withLock { closed -> Bool in
+                if closed { return false }
+                closed = true
+                return true
+            }
+            guard shouldClose else { return }
+            try underlying.close()
         }
-        guard shouldClose else { return }
-        try underlying.close()
     }
 
     /// Passes the bridge to `body`, then closes all owned file descriptors

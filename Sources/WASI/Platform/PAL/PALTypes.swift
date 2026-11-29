@@ -113,6 +113,7 @@ extension FileDescriptor {
         static let dataSync = OpenOptions(rawValue: 1 << 7)
         static let fileSync = OpenOptions(rawValue: 1 << 8)
         static let readSync = OpenOptions(rawValue: 1 << 9)
+        static let closeOnExec = OpenOptions(rawValue: 1 << 10)
     }
 
     /// Permission bits for newly created files, in POSIX octal form (which

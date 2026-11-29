@@ -1,0 +1,17 @@
+(module
+  (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 64) "dev/tty")
+  (func $open_tty (param $slot i32)
+    (if (call $open
+      (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 7) (i32.const 0)
+      (i64.const 2) (i64.const 0) (i32.const 0) (local.get $slot))
+      (then (call $exit (i32.const 93)))))
+  (func (export "_start")
+    (call $open_tty (i32.const 0))
+    (call $open_tty (i32.const 4))
+    (if (call $close (i32.const 3)) (then (call $exit (i32.const 94)))))
+  (func (export "close_tty") (result i32)
+    (call $close (i32.load (i32.const 0)))))

@@ -998,24 +998,23 @@ final class WASIImplementation: Sendable {
 
     /// Close a file descriptor.
     func fd_close(fd: WASIAbi.Fd) throws {
-        NSLog("WK fd_close (internal): \(fd)")
-        let entry = try fdTable.withLock { table -> FdEntry in
-            guard let entry = table[fd] else {
-                throw WASIAbi.Errno.EBADF
+        try withDescriptorTransfer {
+            NSLog("WK fd_close (internal): \(fd)")
+            let entry = try fdTable.withLock { table -> FdEntry in
+                guard let entry = table[fd] else {
+                    throw WASIAbi.Errno.EBADF
+                }
+                table[fd] = nil
+                return entry
             }
-            table[fd] = nil
-            return entry
+            NSLog("WK fd_close (internal): \(entry)")
+            // A borrowed entry (e.g. process stdio) wraps a resource the embedder
+            // owns and outlives the guest: the descriptor leaves the guest's table,
+            // but the resource behind it stays open.
+            let closingEntry = entry.asEntry()
+            guard !closingEntry.isBorrowed else { return }
+            try closingEntry.close()
         }
-        NSLog("WK fd_close (internal): \(entry)")
-        // A borrowed entry (e.g. process stdio) wraps a resource the embedder
-        // owns and outlives the guest: the descriptor leaves the guest's table,
-        // but the resource behind it stays open.
-        let closingEntry = entry.asEntry()
-        guard !closingEntry.isBorrowed else { return }
-        #if os(iOS)
-        if (closingEntry.hostFileDescriptor == 4) { return } // Do not close /dev/tty
-        #endif
-        try closingEntry.close()
     }
 
     /// Synchronize the data of a file to disk.
@@ -1266,7 +1265,7 @@ final class WASIImplementation: Sendable {
         }
         NSLog("WK internal fd_read on hostFileDescriptor: \(fileEntry.hostFileDescriptor)")
         #if os(iOS)
-        if (fileEntry.hostFileDescriptor == 4) { // dev/tty --> write on stdout
+        if (fileEntry as? RegularFileEntry)?.isSyntheticTTY == true {
             // TODO: need to do the same with fd_read, but without delay.
             NSLog("WK internal fd_read: tty detected")
             let fileEntry = try fdTable.withLock { table -> any WASIFile in
@@ -1376,24 +1375,27 @@ final class WASIImplementation: Sendable {
 
     /// Atomically replace a file descriptor by renumbering another file descriptor.
     func fd_renumber(fd: WASIAbi.Fd, to toFd: WASIAbi.Fd) throws {
-        let toClose = try fdTable.withLock { table -> FdEntry? in
-            guard let entry = table[fd] else {
-                throw WASIAbi.Errno.EBADF
+        try withDescriptorTransfer {
+            let toClose = try fdTable.withLock { table -> FdEntry? in
+                guard let entry = table[fd] else {
+                    throw WASIAbi.Errno.EBADF
+                }
+                guard let toEntry = table[toFd] else {
+                    throw WASIAbi.Errno.EBADF
+                }
+                // Renumbering a descriptor onto itself leaves it in place; clearing
+                // the source would otherwise destroy the entry it just installed.
+                guard fd != toFd else { return nil }
+                let closeOnExec = table.closeOnExec.contains(fd)
+                table[toFd] = entry
+                if closeOnExec { table.closeOnExec.insert(toFd) }
+                table[fd] = nil
+                return toEntry
             }
-            guard let toEntry = table[toFd] else {
-                throw WASIAbi.Errno.EBADF
-            }
-            // Renumbering a descriptor onto itself leaves it in place; clearing
-            // the source would otherwise destroy the entry it just installed.
-            guard fd != toFd else { return nil }
-            table[toFd] = entry
-            table[fd] = nil
-            return toEntry
+            // A borrowed resource is left open, as in `fd_close`.
+            guard let closingEntry = toClose?.asEntry(), !closingEntry.isBorrowed else { return }
+            try closingEntry.close()
         }
-        // The displaced entry may be borrowed, in which case it is dropped from
-        // the table but its resource is left open, as in `fd_close`.
-        guard let closingEntry = toClose?.asEntry(), !closingEntry.isBorrowed else { return }
-        try closingEntry.close()
     }
 
     /// Move the offset of a file descriptor.
@@ -1448,7 +1450,7 @@ final class WASIImplementation: Sendable {
         }
         NSLog("WK internal fd_write on hostFileDescriptor: \(entry.hostFileDescriptor)")
         #if os(iOS)
-        if (entry.hostFileDescriptor == 4) { // dev/tty --> write on stdout
+        if (entry as? RegularFileEntry)?.isSyntheticTTY == true {
             // TODO: need to do the same with fd_read, but without delay.
             NSLog("WK internal fd_write: tty detected")
             let entry = try fdTable.withLock { table -> any WASIFile in
@@ -1463,9 +1465,19 @@ final class WASIImplementation: Sendable {
         return try entry.write(vectored: GuestBuffers(iovs: ioVectors, memory: memory))
     }
 
+    #if os(iOS)
+        private func grantedDirectory(fd: WASIAbi.Fd) throws -> (any WASIDir)? {
+            guard fdTable.withLock({ $0.usesDirectoryGrants }) else { return nil }
+            return try directoryEntry(fd: fd)
+        }
+    #endif
+
     /// Create a directory.
     func path_create_directory(dirFd: WASIAbi.Fd, path: String) throws {
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: dirFd) {
+            return try directory.createDirectory(atPath: path)
+        }
         var actualPath = path
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
         if path.hasPrefix("private/var/mobile") || path.hasPrefix("var/mobile") {
@@ -1486,6 +1498,9 @@ final class WASIImplementation: Sendable {
     ) throws -> WASIAbi.Filestat {
         NSLog("WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: dirFd) {
+            return try directory.attributes(path: path, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
+        }
         // a-Shell: call stat directly, convert into fileStat structure
         // TODO: change this with Swift 6.4 / Xcode 27
         var fd_stat = stat()
@@ -1521,6 +1536,12 @@ final class WASIImplementation: Sendable {
     ) throws {
         NSLog("WK path_filestat_set_times: path= \(path)")
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: dirFd) {
+            return try directory.setFilestatTimes(
+                path: path, atim: atim, mtim: mtim, fstFlags: fstFlags,
+                symlinkFollow: flags.contains(.SYMLINK_FOLLOW)
+            )
+        }
         // at this point, fd is either the directory file descriptor or AT_FDCWD
         var myFd:Int32 = 0
         do {
@@ -1563,6 +1584,8 @@ final class WASIImplementation: Sendable {
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
         #if os(iOS)
+        // Legacy linkat uses guest integers as host FDs. Never use it with grants.
+        guard !fdTable.withLock({ $0.usesDirectoryGrants }) else { throw WASIAbi.Errno.ENOTSUP }
         var actualOldPath = oldPath
         var actualNewPath = newPath
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
@@ -1623,7 +1646,21 @@ final class WASIImplementation: Sendable {
 
     /// Read the contents of a symbolic link.
     func path_readlink<M: GuestMemory>(fd: WASIAbi.Fd, path: String, buffer: UnsafeGuestBufferPointer<UInt8>, memory: M) throws -> WASIAbi.Size {
+        func copyLink(_ bytes: [UInt8]) -> WASIAbi.Size {
+            let count = min(Int(buffer.count), bytes.count)
+            if count > 0 {
+                buffer.baseAddress.withHostPointer(in: memory, count: count) { destination in
+                    bytes.withUnsafeBufferPointer { source in
+                        if let start = source.baseAddress { destination.baseAddress?.update(from: start, count: count) }
+                    }
+                }
+            }
+            return WASIAbi.Size(count)
+        }
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: fd) {
+            return try copyLink(directory.readlink(atPath: path))
+        }
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
         var actualPath = path
         if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
@@ -1644,27 +1681,18 @@ final class WASIImplementation: Sendable {
                 }
             }
         }
-        #else
-        let dirEntry = try directoryEntry(fd: fd)
-        let linkBytes = try dirEntry.readlink(atPath: path)
-        let bytesWritten = min(Int(buffer.count), linkBytes.count)
-        if bytesWritten > 0 {
-            // Map the prefix the link fills, not the whole buffer the guest
-            // declared: the rest of it need not be addressable.
-            buffer.baseAddress.withHostPointer(in: memory, count: bytesWritten) { hostBuffer in
-                linkBytes.withUnsafeBytes { linkBytes in
-                    guard let source = linkBytes.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                    hostBuffer.baseAddress?.update(from: source, count: bytesWritten)
-                }
-            }
-        }
-        #endif
         return WASIAbi.Size(bytesWritten)
+        #else
+        return try copyLink(directoryEntry(fd: fd).readlink(atPath: path))
+        #endif
     }
 
     /// Remove a directory.
     func path_remove_directory(dirFd: WASIAbi.Fd, path: String) throws {
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: dirFd) {
+            return try directory.removeDirectory(atPath: path)
+        }
         var actualPath = path
         if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {
             actualPath = "/" + path
@@ -1691,6 +1719,9 @@ final class WASIImplementation: Sendable {
     /// Create a symbolic link.
     func path_symlink(oldPath: String, dirFd: WASIAbi.Fd, newPath: String) throws {
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: dirFd) {
+            return try directory.symlink(from: oldPath, to: newPath)
+        }
         var actualOldPath = oldPath
         var actualNewPath = newPath
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
@@ -1720,6 +1751,9 @@ final class WASIImplementation: Sendable {
     /// Unlink a file.
     func path_unlink_file(dirFd: WASIAbi.Fd, path: String) throws {
         #if os(iOS)
+        if let directory = try grantedDirectory(fd: dirFd) {
+            return try directory.removeFile(atPath: path)
+        }
         var actualPath = path
         // Sometimes, Wasi removes the "/" at the beginning of absolute paths
         if !path.hasPrefix("/") && !FileManager().fileExists(atPath: path) && FileManager().fileExists(atPath: "/" + path) {

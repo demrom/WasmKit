@@ -4,12 +4,14 @@ import WasmTypes
 struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
+    var confinesPaths = false
 }
 
 extension DirEntry: WASIDir, FdWASIEntry {
     #if os(iOS)
-        private func isSyntheticTTY(path: String) -> Bool {
-            (preopenPath == "/dev" && path == "tty") || (preopenPath == "/" && (path == "dev/tty" || path == "/dev/tty"))
+        func isSyntheticTTY(path: String) -> Bool {
+            guard !confinesPaths else { return false }
+            return (preopenPath == "/dev" && path == "tty") || (preopenPath == "/" && (path == "dev/tty" || path == "/dev/tty"))
         }
     #endif
 
@@ -73,32 +75,25 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
-        // A sandboxed command can expose /dev/tty through the root preopen
-        // without opening the /dev directory itself.
-        if isSyntheticTTY(path: path) {
-            return FileDescriptor(rawValue: 4) // special case for /dev/tty
-        }
-        let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
-        // Preserve a-Shell's cwd-relative files for the root preopen. WASI libc
-        // also strips this preopen's slash from absolute paths; resolve a miss
-        // against its descriptor so creating a new absolute file works too.
-        if preopenPath == "/" && !path.hasPrefix("/") {
-            do {
-                return try FileDescriptor.open(path, mode, options: options, permissions: permissions)
-            } catch let error as WASIAbi.Errno {
-                guard error == .ENOENT else { throw error }
+            if !confinesPaths {
+                // Keep the legacy iOS root preopen and synthetic tty behavior.
+                if isSyntheticTTY(path: path) { return FileDescriptor(rawValue: 4) }
+                let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
+                if preopenPath == "/" && !path.hasPrefix("/") {
+                    do {
+                        return try FileDescriptor.open(path, mode, options: options, permissions: permissions)
+                    } catch let error as WASIAbi.Errno {
+                        guard error == .ENOENT else { throw error }
+                    }
+                }
+                return try fd.open(at: path, mode, options: options, permissions: permissions)
             }
-        }
-        return try fd.open(at: path, mode, options: options, permissions: permissions)
-        #else
-        let newFd = try SandboxPrimitives.openAt(
-            start: self.fd,
-            path: GuestPath(path), mode: mode, options: options,
-            // Use 0o600 open mode as the minimum permission
+        #endif
+        if confinesPaths { options.insert(.closeOnExec) }
+        return try SandboxPrimitives.openAt(
+            start: fd, path: GuestPath(path), mode: mode, options: options,
             permissions: .ownerReadWrite
         )
-        return newFd
-        #endif
     }
 
     func setFilestatTimes(
@@ -106,6 +101,19 @@ extension DirEntry: WASIDir, FdWASIEntry {
         atim: WASIAbi.Timestamp, mtim: WASIAbi.Timestamp,
         fstFlags: WASIAbi.FstFlags, symlinkFollow: Bool
     ) throws {
+        if confinesPaths {
+            let (access, modification) = try WASIAbi.Timestamp.platformTimeSpec(
+                atim: atim, mtim: mtim, fstFlags: fstFlags
+            )
+            func update(_ parent: FileDescriptor, _ name: String) throws {
+                try parent.setTimes(at: name, access: access, modification: modification)
+            }
+            if symlinkFollow {
+                return try SandboxPrimitives.withMetadataTarget(start: fd, path: path, update)
+            }
+            let parent = try SandboxPrimitives.openParent(start: fd, path: path)
+            return try parent.withFields(update)
+        }
         let fd = try openFile(
             symlinkFollow: symlinkFollow, path: path,
             oflags: [], accessMode: .write, fdflags: []
@@ -144,8 +152,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
     }
 
-    #if os(iOS)
-        private func renameParent(path: String) throws -> SplitPath {
+    private func renameParent(path: String) throws -> SplitPath {
+        #if os(iOS)
+            if confinesPaths { return try SandboxPrimitives.openParent(start: fd, path: path) }
             guard let (parent, basename) = splitParent(path: path) else {
                 throw WASIAbi.Errno.ENOENT
             }
@@ -158,8 +167,10 @@ extension DirEntry: WASIDir, FdWASIEntry {
                 oflags: .DIRECTORY, accessMode: .read, fdflags: []
             )
             return SplitPath(parentFd: parentFd, basename: basename.string, isTemporary: true)
-        }
-    #endif
+        #else
+            return try SandboxPrimitives.openParent(start: fd, path: path)
+        #endif
+    }
 
     func rename(from sourcePath: String, toDir newDir: any WASIDir, to destPath: String) throws {
         guard let newDir = newDir as? Self else {
@@ -175,18 +186,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
         let oldPath = SandboxPrimitives.stripDirSuffix(sourcePath)
         let newPath = SandboxPrimitives.stripDirSuffix(destPath)
 
-        #if os(iOS)
         let sourceResult = try renameParent(path: oldPath)
-        let destResult = try newDir.renameParent(path: newPath)
-        #else
-        let sourceResult = try SandboxPrimitives.openParent(
-            start: fd, path: oldPath
-        )
-        let destResult = try SandboxPrimitives.openParent(
-            start: newDir.fd, path: newPath
-        )
-        #endif
         try sourceResult.withFields { sourceDir, sourceBasename in
+            let destResult = try newDir.renameParent(path: newPath)
             try destResult.withFields { destDir, destBasename in
                 // Re-append a slash if the original path had one
                 let finalSourceBasename = oldHasTrailingSlash ? sourceBasename + "/" : sourceBasename
@@ -268,6 +270,11 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func attributes(path: String, symlinkFollow: Bool) throws -> WASIAbi.Filestat {
+        if confinesPaths && symlinkFollow {
+            return try SandboxPrimitives.withMetadataTarget(start: fd, path: path) { parent, name in
+                try WASIAbi.Filestat(stat: parent.attributes(at: name, options: [.noFollow]))
+            }
+        }
         var options: FileDescriptor.AtOptions = []
         if !symlinkFollow {
             options.insert(.noFollow)
