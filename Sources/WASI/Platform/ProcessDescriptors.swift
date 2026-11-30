@@ -65,17 +65,25 @@ extension WASIBridgeToHost {
         public let kind: Kind
         /// May narrow the open description (e.g. read-only stdin on a socket).
         public let guestAccess: FileAccessMode?
+        fileprivate let isEmulatedTerminal: Bool
 
         public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind = .file) {
             self.init(descriptor: descriptor, slot: slot, closeOnExec: closeOnExec, kind: kind, guestAccess: nil)
         }
 
         public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind, guestAccess: FileAccessMode?) {
+            self.init(descriptor: descriptor, slot: slot, closeOnExec: closeOnExec,
+                      kind: kind, guestAccess: guestAccess, isEmulatedTerminal: false)
+        }
+
+        fileprivate init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind,
+                         guestAccess: FileAccessMode?, isEmulatedTerminal: Bool) {
             self.descriptor = descriptor
             self.slot = slot
             self.closeOnExec = closeOnExec
             self.kind = kind
             self.guestAccess = guestAccess
+            self.isEmulatedTerminal = isEmulatedTerminal
         }
     }
 
@@ -107,7 +115,8 @@ extension WASIBridgeToHost {
                                 let accessMode = item.guestAccess ?? hostAccess
                                 guard hostAccess.isSuperset(of: accessMode) else { throw WASIAbi.Errno.ENOTSUP }
                                 fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
-                                entry = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: accessMode))
+                                entry = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: accessMode,
+                                                               isEmulatedTerminal: item.isEmulatedTerminal))
                             case .directory(let label):
                                 guard item.guestAccess == nil else { throw WASIAbi.Errno.EINVAL }
                                 guard try Self.fileType(item.descriptor) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
@@ -227,6 +236,7 @@ extension WASIBridgeToHost {
                 let fd: CInt
                 let kind: InheritedDescriptor.Kind
                 let guestAccess: FileAccessMode?
+                let isEmulatedTerminal: Bool
                 switch entry {
                 case .file(let file as any FdWASIFile):
                     fd = file.fd.rawValue
@@ -236,17 +246,19 @@ extension WASIBridgeToHost {
                     }
                     guestAccess = scope == .extra ? nil : file.accessMode
                     kind = .file
+                    isEmulatedTerminal = file.isEmulatedTerminal
                 case .directory(let directory as DirEntry):
                     fd = directory.fd.rawValue
                     guard try fileType(fd) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
                     kind = .directory(preopen: directory.preopenPath)
                     guestAccess = nil
+                    isEmulatedTerminal = false
                 default:
                     throw WASIAbi.Errno.ENOTSUP
                 }
                 return InheritedDescriptor(
                     descriptor: fd, slot: slot, closeOnExec: table.closeOnExec.contains(slot),
-                    kind: kind, guestAccess: guestAccess)
+                    kind: kind, guestAccess: guestAccess, isEmulatedTerminal: isEmulatedTerminal)
             }
         }
     #endif
@@ -385,7 +397,8 @@ extension WASIBridgeToHost {
                 guard let file = original.asFile() as? any FdWASIFile else { throw WASIAbi.Errno.ENOTSUP }
                 let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
                 let prior = table[target]?.asEntry()
-                table[target] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode))
+                table[target] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode,
+                                                       isEmulatedTerminal: file.isEmulatedTerminal))
                 return prior
             }
             // POSIX does not report an error closing the displaced descriptor.

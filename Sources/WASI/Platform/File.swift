@@ -1,5 +1,8 @@
 import WasmTypes
 import Foundation
+#if os(iOS)
+    import ios_system
+#endif
 
 protocol FdWASIEntry: WASIEntry {
     var fd: FileDescriptor { get }
@@ -11,6 +14,7 @@ extension FdWASIEntry {
 
 protocol FdWASIFile: WASIFile, FdWASIEntry {
     var accessMode: FileAccessMode { get }
+    var isEmulatedTerminal: Bool { get }
 }
 
 extension FdWASIFile {
@@ -106,6 +110,7 @@ extension FdWASIFile {
 struct RegularFileEntry: FdWASIFile {
     let fd: FileDescriptor
     let accessMode: FileAccessMode
+    var isEmulatedTerminal = false
 }
 
 extension FdWASIFile {
@@ -119,6 +124,14 @@ struct StdioFileEntry: FdWASIFile {
     let accessMode: FileAccessMode
 
     let isBorrowed: Bool = true
+
+    var isEmulatedTerminal: Bool {
+        #if os(iOS)
+            return ios_isatty(fd.rawValue) != 0
+        #else
+            return false
+        #endif
+    }
 
     func attributes() throws -> WASIAbi.Filestat {
         return WASIAbi.Filestat(
