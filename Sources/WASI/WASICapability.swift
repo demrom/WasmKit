@@ -1,5 +1,7 @@
 import WasmTypes
+#if os(iOS)
 import ios_system
+#endif
 
 /// Wraps an implementation so thrown ``WASIAbi/Errno`` values surface as the
 /// errno return value the ABI expects.
@@ -673,7 +675,7 @@ extension WASIImplementation {
                 // and "memory" is buffer, "linkBytes" should be path
                 let bytesWritten = min(Int(path.count), path_len)
                 if bytesWritten > 0 {
-                    retPointer.withHostPointer(in: buffer) { hostBuffer in
+                    try retPointer.withHostPointer(in: buffer) { hostBuffer in
                         path.withUnsafeBytes { path in
                             guard let source = path.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                             hostBuffer.baseAddress?.update(from: source, count: bytesWritten)
@@ -683,7 +685,7 @@ extension WASIImplementation {
                 NSLog("wasmkit ashell_getcwd: \(path)")
 
                 let retPointerSize = UnsafeGuestPointer<WASIAbi.Size>(offset: arguments[2].i32)
-                retPointerSize.write(WASIAbi.Size(bytesWritten), to: buffer)
+                try retPointerSize.write(WASIAbi.Size(bytesWritten), to: buffer)
                 
                 return [.i32(.init(WASIAbi.Errno.SUCCESS.rawValue))]
             }
@@ -703,6 +705,7 @@ extension WASIImplementation {
             }
         }
 
+        #if os(iOS)
         preview1["ashell_system"] = wasiFunction(
             type: .init(parameters: [.i32, .i32], results: [.i32])
         )
@@ -728,7 +731,7 @@ extension WASIImplementation {
                 throw try WASIAbi.Errno(platformErrno: result)
             }
         }
-        
+        #endif
 
         return preview1
     }
