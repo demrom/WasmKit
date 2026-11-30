@@ -1,3 +1,4 @@
+import Foundation
 import WasmTypes
 #if os(iOS)
 import ios_system
