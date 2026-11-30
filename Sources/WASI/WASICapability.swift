@@ -706,11 +706,11 @@ extension WASIImplementation {
             }
         }
 
-        #if os(iOS)
         preview1["ashell_system"] = wasiFunction(
             type: .init(parameters: [.i32, .i32], results: [.i32])
         )
         { caller, arguments in
+            #if os(iOS)
             try withMemoryBuffer(caller: caller) { buffer in
                 // i(*i)
                 // command, commandLen
@@ -731,8 +731,10 @@ extension WASIImplementation {
                 NSLog("wasmkit ashell_system error: \(result)")
                 throw try WASIAbi.Errno(platformErrno: result)
             }
+            #else
+            throw WASIAbi.Errno.ENOSYS
+            #endif
         }
-        #endif
 
         return preview1
     }
