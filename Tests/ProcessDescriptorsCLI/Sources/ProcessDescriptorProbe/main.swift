@@ -83,8 +83,75 @@ func run(_ bridge: WASIBridgeToHost, module: WasmKit.Module) throws -> UInt32 {
     }
 #endif
 
+#if os(macOS) && !BASELINE
+    func probeWritableStdio(wasm: String, output: String) throws -> UInt32 {
+        let writer = open(output, O_WRONLY | O_CLOEXEC)
+        let reader = open(output, O_RDONLY | O_CLOEXEC)
+        defer {
+            if writer >= 0 { _ = close(writer) }
+            if reader >= 0 { _ = close(reader) }
+        }
+        try check(writer >= 0 && reader >= 0)
+        func expectDenied(_ descriptor: CInt, slot: UInt32) throws {
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                do {
+                    try bridge.installExactProcessDescriptors([.init(descriptor: descriptor, slot: slot, closeOnExec: false)])
+                    throw POSIXError(.EIO)
+                } catch WASIAbi.Errno.EPERM {}
+            }
+        }
+        try expectDenied(reader, slot: 1)
+        try expectDenied(writer, slot: 8)
+
+        let sender = try WASIBridgeToHost(fileSystem: .host())
+        let receiver = try WASIBridgeToHost(fileSystem: .host())
+        defer {
+            try? sender.close()
+            try? receiver.close()
+        }
+        do {
+            try sender.installExactProcessDescriptors(
+                [UInt32(1), 2].map {
+                    .init(descriptor: writer, slot: $0, closeOnExec: false)
+                })
+        } catch WASIAbi.Errno.EPERM {
+            return 79
+        }
+        try sender.withExactProcessDescriptors { entries in
+            try check(entries.allSatisfy { $0.guestAccess == .write })
+            try receiver.installExactProcessDescriptors(entries)
+        }
+        try sender.close()
+        let status = try run(receiver, module: parseWasm(filePath: wasm))
+        if status != 0 { return status }
+
+        var sockets: [CInt] = [-1, -1]
+        try check(socketpair(AF_UNIX, SOCK_DGRAM, 0, &sockets) == 0)
+        defer { for socket in sockets { _ = close(socket) } }
+        try check(setenv("PROBE_DENY_SOCKET_FD", String(sockets[0]), 1) == 0)
+        defer { unsetenv("PROBE_DENY_SOCKET_FD") }
+        var attributes = stat()
+        try check(fstat(sockets[0], &attributes) == -1 && errno == EPERM)
+        let socketTarget = try WASIBridgeToHost(fileSystem: .host())
+        return try socketTarget.runAndClose { bridge in
+            do {
+                try bridge.installExactProcessDescriptors([.init(descriptor: sockets[0], slot: 1, closeOnExec: false)])
+                return 78
+            } catch WASIAbi.Errno.ENOTSUP {
+                return 0
+            }
+        }
+    }
+#endif
+
 func probe() throws -> UInt32 {
     let args = CommandLine.arguments
+    #if os(macOS) && !BASELINE
+        if args.count == 4 && args[1] == "--writable-stdio" {
+            return try probeWritableStdio(wasm: args[2], output: args[3])
+        }
+    #endif
     #if os(iOS) && !BASELINE
         guard args.count == 3 || args.count == 4 else { throw POSIXError(.EINVAL) }
     #else

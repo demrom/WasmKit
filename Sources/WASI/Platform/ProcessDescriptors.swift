@@ -103,7 +103,7 @@ extension WASIBridgeToHost {
                             let fd: CInt
                             switch item.kind {
                             case .file:
-                                let hostAccess = try Self.transferableFileMode(item.descriptor, allowStreamSocket: exact)
+                                let hostAccess = try Self.transferableFileMode(item.descriptor, slot: item.slot, allowStreamSocket: exact)
                                 let accessMode = item.guestAccess ?? hostAccess
                                 guard hostAccess.isSuperset(of: accessMode) else { throw WASIAbi.Errno.ENOTSUP }
                                 fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
@@ -213,7 +213,7 @@ extension WASIBridgeToHost {
                         case .file(let file as FdWASIFile) where exact || file is RegularFileEntry:
                             guard (file as? RegularFileEntry)?.isSyntheticTTY != true else { throw WASIAbi.Errno.ENOTSUP }
                             source = file.fd.rawValue
-                            let hostAccess = try Self.transferableFileMode(source, allowStreamSocket: exact)
+                            let hostAccess = try Self.transferableFileMode(source, slot: slot, allowStreamSocket: exact)
                             guard exact ? hostAccess.isSuperset(of: file.accessMode) : hostAccess == file.accessMode else {
                                 throw WASIAbi.Errno.ENOTSUP
                             }
@@ -261,19 +261,32 @@ extension WASIBridgeToHost {
             return attributes.st_mode & S_IFMT
         }
 
-        private static func transferableFileMode(_ fd: CInt, allowStreamSocket: Bool) throws -> FileAccessMode {
-            switch try transferableType(fd) {
+        private static func transferableFileMode(_ fd: CInt, slot: UInt32, allowStreamSocket: Bool) throws -> FileAccessMode {
+            let type: mode_t
+            do {
+                type = try transferableType(fd)
+            } catch let error as WASIAbi.Errno where error == .EPERM && (slot == 1 || slot == 2) {
+                // ExtensionKit can deny metadata for an already-open output stream.
+                // Writable Darwin descriptors cannot refer to directories.
+                let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
+                let mode = flags & O_ACCMODE
+                guard flags & O_EVTONLY == 0, mode == O_WRONLY || mode == O_RDWR else { throw error }
+                var socketType: CInt = 0
+                var socketTypeSize = socklen_t(MemoryLayout<CInt>.size)
+                if getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &socketTypeSize) == 0 {
+                    try validateTransferableSocket(fd, type: socketType, allowed: allowStreamSocket)
+                } else if errno != ENOTSOCK {
+                    throw error
+                }
+                return mode == O_WRONLY ? .write : [.read, .write]
+            }
+            switch type {
             case S_IFREG, S_IFCHR, S_IFIFO: break
             case S_IFSOCK where allowStreamSocket:
                 var type: CInt = 0
                 var typeSize = socklen_t(MemoryLayout<CInt>.size)
                 try valueOrErrno { getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) }
-                guard type == SOCK_STREAM else { throw WASIAbi.Errno.ENOTSUP }
-                var peer = sockaddr()
-                var peerSize = socklen_t(MemoryLayout<sockaddr>.size)
-                guard getpeername(fd, &peer, &peerSize) == 0, peer.sa_family == sa_family_t(AF_UNIX) else {
-                    throw WASIAbi.Errno.ENOTSUP
-                }
+                try validateTransferableSocket(fd, type: type, allowed: allowStreamSocket)
             default: throw WASIAbi.Errno.ENOTSUP
             }
             let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
@@ -282,6 +295,15 @@ extension WASIBridgeToHost {
             case O_WRONLY: return .write
             case O_RDWR: return [.read, .write]
             default: throw WASIAbi.Errno.ENOTSUP
+            }
+        }
+
+        private static func validateTransferableSocket(_ fd: CInt, type: CInt, allowed: Bool) throws {
+            guard allowed, type == SOCK_STREAM else { throw WASIAbi.Errno.ENOTSUP }
+            var peer = sockaddr()
+            var peerSize = socklen_t(MemoryLayout<sockaddr>.size)
+            guard getpeername(fd, &peer, &peerSize) == 0, peer.sa_family == sa_family_t(AF_UNIX) else {
+                throw WASIAbi.Errno.ENOTSUP
             }
         }
     #endif

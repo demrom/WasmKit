@@ -14,4 +14,17 @@ The guest reads successive bytes through two inherited slots, checks that stdin 
 
 To run the same guest against a pre-change checkout, set `WASMKIT_SOURCE` to that checkout and append `-Xswiftc -DBASELINE` when building. The baseline guest exits 81 because slot 8 is missing.
 
+On macOS, run the writable-stdio regression with a metadata fault restricted to a single scratch file:
+
+```sh
+xcrun clang -dynamiclib -Wall -Wextra -Werror deny-output-metadata.c -o "$out/deny-output-metadata.dylib"
+wasm-tools parse writable-stdio.wat -o "$out/writable-stdio.wasm"
+: >"$out/stdio"
+DYLD_INSERT_LIBRARIES="$out/deny-output-metadata.dylib" PROBE_DENY_METADATA="$out/stdio" \
+  "$out/build/debug/ProcessDescriptorProbe" --writable-stdio "$out/writable-stdio.wasm" "$out/stdio"
+test "$(cat "$out/stdio")" = AB
+```
+
+The guest writes through both inherited output slots after an exact handoff. The same metadata denial must still reject a read-only descriptor at slot 1 and a writable descriptor outside stdio. The same fault is injected on a datagram socket, which must still be rejected at slot 1. The probe exits 79 if installing writable output fails with EPERM, or 78 if installing the datagram socket wrongly succeeds.
+
 For an iOS Simulator build of the same probe, compile `legacy-tty.wat` and pass its WebAssembly binary as the optional third argument. It opens the legacy synthetic tty in two guest slots and verifies that a directory handoff does not turn the borrowed stream into an owned descriptor.
