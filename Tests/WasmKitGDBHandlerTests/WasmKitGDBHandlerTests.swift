@@ -187,9 +187,16 @@
 
                 _ = try h.handle(command: .init(kind: .resumeThreads, arguments: "s:1"))
                 let second = pairs(try h.handle(command: .init(kind: .threadStopInfo, arguments: "")))
-                #expect(second["reason"] == "breakpoint")
+                // A step arrives at the second breakpoint without hitting it, as it would a breakpoint
+                // instruction it has not executed yet.
+                #expect(second["reason"] == "trace")
                 #expect(second["thread-pcs"] == hostHex(higher))
                 #expect(try callStack(h).first == higher)
+
+                // Resuming hits it, without moving.
+                let third = pairs(try h.handle(command: .init(kind: .continue, arguments: "")))
+                #expect(third["reason"] == "breakpoint")
+                #expect(third["thread-pcs"] == hostHex(higher))
             }
         }
 
@@ -357,6 +364,18 @@
                 let unknown = DebuggerMemoryView.moduleInstanceID + 1
                 let resp = try h.handle(
                     command: .init(kind: .wasmGlobal, arguments: "0;instance:\(unknown);"))
+                guard case .error = resp.kind else {
+                    Issue.record("expected an error reply, got \(resp.kind)")
+                    return
+                }
+            }
+        }
+
+        @Test
+        func wasmGlobalRefusesAnIndexOutOfRange() throws {
+            try withHandler(debugging: Self.globalWAT) { h in
+                let resp = try h.handle(
+                    command: .init(kind: .wasmGlobal, arguments: "2;instance:\(DebuggerMemoryView.moduleInstanceID)"))
                 guard case .error = resp.kind else {
                     Issue.record("expected an error reply, got \(resp.kind)")
                     return

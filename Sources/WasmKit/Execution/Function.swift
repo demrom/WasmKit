@@ -135,7 +135,8 @@ public struct Function: Equatable {
     /// - Returns: The results of the function invocation.
     @discardableResult
     public func invoke(_ arguments: [Value] = []) throws -> [Value] {
-        return try handle.invoke(arguments, store: store)
+        var stack = ExecutionStack(engine: store.engine)
+        return try handle.invoke(arguments, store: store, stack: &stack)
     }
 
     /// Invokes a function of the given address with the given parameters.
@@ -212,11 +213,12 @@ struct InternalFunction: Equatable, Hashable {
         return InternalFunction(bitPattern: handle.bitPattern | 0b1)
     }
 
+    // A function reference is never null, so these do not check.
     var wasm: EntityHandle<WasmFunctionEntity> {
-        EntityHandle(unsafe: UnsafeMutablePointer(bitPattern: bitPattern & ~0b0)!)
+        EntityHandle(unsafe: UnsafeMutablePointer(bitPattern: bitPattern & ~0b0).unsafelyUnwrapped)
     }
     var host: EntityHandle<HostFunctionEntity> {
-        EntityHandle(unsafe: UnsafeMutablePointer(bitPattern: bitPattern & ~0b1)!)
+        EntityHandle(unsafe: UnsafeMutablePointer(bitPattern: bitPattern & ~0b1).unsafelyUnwrapped)
     }
 }
 
@@ -227,22 +229,6 @@ extension InternalFunction: ValidatableEntity {
 }
 
 extension InternalFunction {
-    func invoke(_ arguments: [Value], store: Store) throws -> [Value] {
-        if isWasm {
-            let entity = wasm
-            let resolvedType = store.engine.resolveType(entity.type)
-            try check(functionType: resolvedType, parameters: arguments)
-            return try executeWasm(
-                store: store,
-                function: self,
-                type: resolvedType,
-                arguments: arguments
-            )
-        } else {
-            return try invokeHost(arguments, store: store)
-        }
-    }
-
     func invoke(
         _ arguments: [Value], store: Store, stack: inout ExecutionStack
     ) throws -> [Value] {
@@ -263,7 +249,7 @@ extension InternalFunction {
         }
     }
 
-    private func invokeHost(_ arguments: [Value], store: Store) throws -> [Value] {
+    func invokeHost(_ arguments: [Value], store: Store) throws -> [Value] {
         let entity = host
         let resolvedType = store.engine.resolveType(entity.type)
         try check(functionType: resolvedType, parameters: arguments)
@@ -305,10 +291,7 @@ extension InternalFunction {
     /// callee must use this instead of ``assumeCompiled()``.
     func compiledIseq() -> InstructionSequence? {
         guard isWasm else { return nil }
-        switch self.wasm.code {
-        case .compiled(let iseq), .debuggable(_, let iseq): return iseq
-        case .uncompiled: return nil
-        }
+        return self.wasm.code.instructionSequence
     }
 
     /// - Precondition: the callee is a wasm function and is already compiled.
@@ -319,12 +302,9 @@ extension InternalFunction {
         function: EntityHandle<WasmFunctionEntity>
     ) {
         let entity = self.wasm
-        switch entity.code {
-        case .compiled(let iseq), .debuggable(_, let iseq):
-            return (iseq, entity)
-        case .uncompiled:
-            preconditionFailure()
-        }
+        // Unchecked: this runs on every internal call. Both compiled cases
+        // keep the sequence first in their payload, so this is a single load.
+        return (entity.code.instructionSequence.unsafelyUnwrapped, entity)
     }
 }
 
@@ -333,6 +313,8 @@ struct WasmFunctionEntity {
     let instance: InternalInstance
     let index: FunctionIndex
     let numberOfNonParameterLocalSlots: Int
+    /// The size of the function body in bytes, which sizes its constant pool.
+    let codeSize: Int
     var code: CodeBody
 
     init(index: FunctionIndex, type: InternedFuncType, code: InternalUncompiledCode, instance: InternalInstance) {
@@ -340,6 +322,7 @@ struct WasmFunctionEntity {
         self.instance = instance
         self.code = .uncompiled(code)
         self.numberOfNonParameterLocalSlots = code.locals.reduce(into: 0) { $0 += $1.stackSlotCount }
+        self.codeSize = code.expression.count
         self.index = index
     }
 
@@ -347,7 +330,7 @@ struct WasmFunctionEntity {
         switch code {
         case .uncompiled(let code):
             return try compile(store: store, code: code)
-        case .compiled(let iseq), .debuggable(_, let iseq):
+        case .compiled(let iseq), .debuggable(let iseq, _):
             return iseq
         }
     }
@@ -388,13 +371,13 @@ extension EntityHandle<WasmFunctionEntity> {
             return try self.withValue {
                 let iseq = try $0.compile(store: store, code: code)
                 if $0.instance.isDebuggable {
-                    $0.code = .debuggable(code, iseq)
+                    $0.code = .debuggable(iseq, code)
                 } else {
                     $0.code = .compiled(iseq)
                 }
                 return iseq
             }
-        case .compiled(let iseq), .debuggable(_, let iseq):
+        case .compiled(let iseq), .debuggable(let iseq, _):
             return iseq
         }
     }
@@ -405,22 +388,64 @@ typealias InternalUncompiledCode = EntityHandle<Code>
 /// A compiled instruction sequence.
 struct InstructionSequence {
     let instructions: UnsafeMutableBufferPointer<CodeSlot>
-    /// The maximum height of the value stack during execution of this function.
-    /// This height does not count the locals.
+    /// The maximum height of the value stack, which starts at `sp`.
     let maxStackHeight: Int
 
-    /// The image a new frame's local and constant area starts out as: one zero
-    /// slot per non-parameter local slot, followed by the constant pool.
+    /// The image the constants and the locals of a new frame start out as: the
+    /// constants that were given a slot, then the default value of each
+    /// non-parameter local slot. It ends right below the saved slots.
     ///
-    /// The two halves are kept in one buffer so entering a function is a single
-    /// contiguous copy instead of a `memset` of the locals plus a `memcpy` of the
-    /// pool. See ``FrameHeaderLayout`` for how these land on the stack.
-    let frameInit: UnsafeBufferPointer<UntypedValue>
+    /// The image is kept in one buffer so entering a function is a single
+    /// contiguous copy. It is addressed the way the frame is: it occupies the
+    /// bytes `frameInitOffset ..< -24` from ``frameInitAnchor``, just as it
+    /// does from the new frame's `sp`, so a call copies it with the same
+    /// offsets from both and computes no address.
+    let frameInitAnchor: UnsafeRawPointer
+    /// The byte offset of the start of the image from ``frameInitAnchor``, and
+    /// from `sp`. Never above the saved slots, `-24`.
+    let frameInitOffset: Int
 
-    init(instructions: UnsafeMutableBufferPointer<CodeSlot>, maxStackHeight: Int, frameInit: UnsafeBufferPointer<UntypedValue>) {
+    /// The largest frame-initialization image, in bytes, that a call copies
+    /// with fixed-size moves instead of `memcpy`.
+    static let smallFrameInitByteCount = 128
+
+    /// Whether the frame-initialization image is at most
+    /// ``smallFrameInitByteCount`` bytes, so `internalCall` can enter the
+    /// function without the throwing `internalCallSlow` path.
+    var hasSmallFrameInit: Bool {
+        let savedSlotsOffset = -StackLayout.numberOfSavingSlots * MemoryLayout<UntypedValue>.stride
+        return frameInitOffset >= savedSlotsOffset - Self.smallFrameInitByteCount
+    }
+
+    /// The frame-initialization image as a buffer.
+    var frameInit: UnsafeBufferPointer<UntypedValue> {
+        let savedSlotsOffset = -StackLayout.numberOfSavingSlots * MemoryLayout<UntypedValue>.stride
+        return UnsafeBufferPointer(
+            start: (frameInitAnchor + frameInitOffset).assumingMemoryBound(to: UntypedValue.self),
+            count: (savedSlotsOffset - frameInitOffset) / MemoryLayout<UntypedValue>.stride
+        )
+    }
+
+    /// The number of slots from the start of the parameter area to `sp`. See
+    /// ``StackLayout/entryOffset``.
+    let entryOffset: Int
+
+    /// The number of slots the parameters take.
+    let parameterSlotCount: Int
+
+    init(
+        instructions: UnsafeMutableBufferPointer<CodeSlot>,
+        maxStackHeight: Int,
+        frameInit: (anchor: UnsafeRawPointer, offset: Int),
+        entryOffset: Int,
+        parameterSlotCount: Int
+    ) {
         self.instructions = instructions
         self.maxStackHeight = maxStackHeight
-        self.frameInit = frameInit
+        self.frameInitAnchor = frameInit.anchor
+        self.frameInitOffset = frameInit.offset
+        self.entryOffset = entryOffset
+        self.parameterSlotCount = parameterSlotCount
     }
 
     var baseAddress: UnsafeMutablePointer<CodeSlot> {
@@ -431,7 +456,16 @@ struct InstructionSequence {
 enum CodeBody {
     case uncompiled(InternalUncompiledCode)
     case compiled(InstructionSequence)
-    case debuggable(InternalUncompiledCode, InstructionSequence)
+    /// The sequence comes first, as in `compiled`, so that reading it does not
+    /// depend on which of the two cases this is.
+    case debuggable(InstructionSequence, InternalUncompiledCode)
+
+    var instructionSequence: InstructionSequence? {
+        switch self {
+        case .compiled(let iseq), .debuggable(let iseq, _): return iseq
+        case .uncompiled: return nil
+        }
+    }
 }
 
 extension Reference {
@@ -447,5 +481,6 @@ extension EntityHandle<WasmFunctionEntity> {
     var instance: InternalInstance { withValue { $0.instance } }
     var index: FunctionIndex { withValue { $0.index } }
     var numberOfNonParameterLocalSlots: Int { withValue { $0.numberOfNonParameterLocalSlots } }
+    var codeSize: Int { withValue { $0.codeSize } }
     var code: CodeBody { withValue { $0.code } }
 }

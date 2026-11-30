@@ -8,6 +8,11 @@ struct InstructionValidator {
         if memarg.align > naturalAlignment {
             throw WasmKitError(message: .invalidMemArgAlignment(memarg: memarg, naturalAlignment: naturalAlignment))
         }
+        // With memory64 enabled the parser reads every offset as u64, so a 32-bit memory's
+        // offset range is checked here.
+        if memarg.offset > UInt32.max, try !context.isMemory64(memoryIndex: memarg.memory) {
+            throw WasmKitError(message: .memArgOffsetOutOfRange(offset: memarg.offset))
+        }
     }
 
     func validateGlobalSet(_ type: GlobalType) throws(WasmKitError) {
@@ -81,7 +86,7 @@ struct ModuleValidator {
     }
 
     func validate() throws(WasmKitError) {
-        if module.memoryTypes.count > 1 {
+        if module.memoryTypes.count > 1 && !module.features.contains(.multiMemory) {
             throw WasmKitError(message: .multipleMemoriesNotPermitted)
         }
         // Multiple tables are allowed with reference types feature
@@ -101,7 +106,7 @@ struct ModuleValidator {
             }
         }
         for tagTypeIndex in module.tagTypes {
-            let tagType = try Module.resolveType(tagTypeIndex, typeSection: module.types)
+            let tagType = try module.types.functionType(at: tagTypeIndex)
             guard tagType.results.isEmpty else {
                 throw WasmKitError(message: .nonEmptyTagResultType)
             }

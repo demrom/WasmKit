@@ -104,6 +104,18 @@ struct LVReg: Equatable, ShiftedVReg, CustomStringConvertible {
         self.value = storage
     }
 
+    /// Creates a register from a slot index relative to `sp`, which must be
+    /// representable (see ``canRepresent(slotIndex:)``).
+    init(slotIndex: Int) {
+        self.value = Int32(slotIndex * MemoryLayout<StackSlot>.size)
+    }
+
+    /// Whether `slotIndex` can be represented without truncation.
+    static func canRepresent(slotIndex: Int) -> Bool {
+        let (byteOffset, overflow) = slotIndex.multipliedReportingOverflow(by: MemoryLayout<StackSlot>.size)
+        return !overflow && Int32(exactly: byteOffset) != nil
+    }
+
     /// The register at slot index zero, i.e. `sp` itself.
     static let zero = LVReg(storage: 0)
 
@@ -137,6 +149,15 @@ struct LLVReg: Equatable, ShiftedVReg, CustomStringConvertible {
 // MARK: - Immediate load/emit support
 
 /// A protocol that represents an immediate associated with an instruction.
+extension InstructionImmediate {
+    /// The number of code slots the immediate takes up.
+    static var slotCount: Int {
+        var count = 0
+        emit { _ in count += 1 }
+        return count
+    }
+}
+
 protocol InstructionImmediate {
     /// Loads an immediate from the instruction sequence.
     ///
@@ -249,8 +270,9 @@ extension Instruction.BrTableOperand {
 ///    *enclosing* scope (the `try_table`'s own label is not yet in scope), so clauses are
 ///    processed before pushing the `try_table` control frame.
 /// 3. **Execute**: The `catchHandlers` instruction registers entries as `ExceptionHandler`
-///    values on a handler stack. On `throw`, `handleException` walks the stack top-down to
-///    find a matching handler (by tag identity, or `catch_all`), unwinds `sp`, writes the
+///    values on a handler stack, last clause first. On `throw`, `handleException` walks the
+///    stack top-down, so each `try_table`'s clauses are tried in source order, to find a
+///    matching handler (by tag identity, or `catch_all`), unwinds `sp`, writes the
 ///    exception payload into the target registers, and jumps to the handler `pc`.
 ///    `catchHandlersEnd` pops handlers when control exits the `try_table` normally or via branch.
 struct CatchTableEntry {
@@ -289,8 +311,8 @@ extension Instruction.CatchHandlersOperand {
 }
 
 extension Instruction.CallOperand {
-    init(callee: InternalFunction, spAddend: VReg) {
-        self.init(rawCallee: UInt64(UInt(bitPattern: callee.bitPattern)), spAddend: spAddend)
+    init(callee: InternalFunction, arguments: VReg, spAddend: LVReg) {
+        self.init(rawCallee: UInt64(UInt(bitPattern: callee.bitPattern)), arguments: arguments, spAddend: spAddend)
     }
 
     var callee: InternalFunction {
@@ -300,8 +322,8 @@ extension Instruction.CallOperand {
 
 extension Instruction.CallIndirectOperand {
 
-    init(tableIndex: UInt32, type: InternedFuncType, index: VReg, spAddend: VReg) {
-        self.init(tableIndex: tableIndex, rawType: type.id, index: index, spAddend: spAddend)
+    init(tableIndex: UInt32, type: InternedFuncType, index: VReg, arguments: VReg) {
+        self.init(tableIndex: tableIndex, rawType: type.id, index: index, arguments: arguments)
     }
 
     var type: InternedFuncType {
@@ -310,8 +332,8 @@ extension Instruction.CallIndirectOperand {
 }
 
 extension Instruction.ReturnCallOperand {
-    init(callee: InternalFunction) {
-        self.init(rawCallee: UInt64(UInt(bitPattern: callee.bitPattern)))
+    init(callee: InternalFunction, arguments: VReg, frameBase: LVReg) {
+        self.init(rawCallee: UInt64(UInt(bitPattern: callee.bitPattern)), arguments: arguments, frameBase: frameBase)
     }
 
     var callee: InternalFunction {
@@ -321,8 +343,8 @@ extension Instruction.ReturnCallOperand {
 
 extension Instruction.ReturnCallIndirectOperand {
 
-    init(tableIndex: UInt32, type: InternedFuncType, index: VReg) {
-        self.init(tableIndex: tableIndex, rawType: type.id, index: index)
+    init(tableIndex: UInt32, type: InternedFuncType, index: VReg, arguments: VReg, frameBase: LVReg) {
+        self.init(tableIndex: tableIndex, rawType: type.id, index: index, arguments: arguments, frameBase: frameBase)
     }
 
     var type: InternedFuncType {
@@ -392,6 +414,33 @@ extension Instruction {
             return opcodeID
         }
     }
+
+    /// The opcode whose handler `slot`, the first slot of an emitted instruction, dispatches to.
+    ///
+    /// Takes the slot's value rather than its address, so that a caller can pass the head slot a
+    /// breakpoint replaced. Opcodes sharing a direct-threaded handler (see `handlerIdentity` in
+    /// VMSpec) come back as the first of them, which runs the same body.
+    static func opcode(ofHeadSlot slot: CodeSlot, threadingModel: EngineConfiguration.ThreadingModel) -> OpcodeID {
+        switch threadingModel {
+        case .direct:
+            guard let opcode = directHeadSlotOpcodes[slot] else {
+                preconditionFailure("Not a direct-threaded head slot: \(slot)")
+            }
+            return opcode
+        case .token:
+            return slot
+        }
+    }
+
+    /// Reverse of ``handler(opcodeID:)``, built on first use.
+    private static let directHeadSlotOpcodes: [CodeSlot: OpcodeID] = {
+        var opcodes = [CodeSlot: OpcodeID]()
+        // Downward, so that the first opcode sharing a handler is the one left in the map.
+        for opcode in (0..<OpcodeID(opcodeCount)).reversed() {
+            opcodes[CodeSlot(handler(opcodeID: opcode))] = opcode
+        }
+        return opcodes
+    }()
 }
 
 // MARK: - Instruction printing support
@@ -404,6 +453,7 @@ extension Instruction {
 
             guard let cursorStart = instructions.baseAddress else { return }
             let cursorEnd = cursorStart.advanced(by: instructions.count)
+            let threadingModel = context.function.store.engine.configuration.threadingModel
 
             var cursor = cursorStart
             while cursor < cursorEnd {
@@ -413,7 +463,7 @@ extension Instruction {
                     hexOffset = "0" + hexOffset
                 }
                 target.write("0x\(hexOffset): ")
-                let instruction = Instruction.load(from: &cursor)
+                let instruction = Instruction.load(from: &cursor, threadingModel: threadingModel)
                 context.print(
                     instruction: instruction,
                     instructionOffset: cursor - cursorStart,
@@ -430,7 +480,7 @@ extension Instruction {
         var nameRegistry: NameRegistry
 
         func reg<R: FixedWidthInteger>(_ reg: R) -> String {
-            let adjusted = R(FrameHeaderLayout.size(of: function.type)) + reg
+            let adjusted = R(StackLayout.numberOfSavingSlots) + reg
             if shouldColor {
                 let regColor = adjusted < 15 ? "\u{001B}[3\(adjusted + 1)m" : ""
                 return "\(regColor)reg:\(reg)\u{001B}[0m"
@@ -475,7 +525,7 @@ extension Instruction {
         ) where Target: TextOutputStream {
             // Local helpers capture only what they need, so rendering a
             // register does not retain the whole context.
-            let frameHeaderSize = FrameHeaderLayout.size(of: function.type)
+            let frameHeaderSize = StackLayout.numberOfSavingSlots
             let shouldColor = self.shouldColor
             func regCore(_ reg: Int) -> String {
                 let adjusted = frameHeaderSize + reg
@@ -503,6 +553,14 @@ extension Instruction {
             }
             func binBin(_ name: String, _ op: Instruction.BinBinOperand) {
                 target.write("\(reg(op.result)) = \(name) \(reg(op.x)), \(reg(op.y)), \(reg(op.z))")
+            }
+            func mulWide(_ name: String, _ op: Instruction.MulWideOperand) {
+                target.write("\(reg(op.low)), \(reg(op.high)) = \(name) \(reg(op.lhs)), \(reg(op.rhs))")
+            }
+            func binary128(_ name: String, _ op: Instruction.Binary128Operand) {
+                target.write(
+                    "\(reg(op.low)), \(reg(op.high)) = \(name) \(reg(op.lhsLow)), \(reg(op.lhsHigh)), \(reg(op.rhsLow)), \(reg(op.rhsHigh))"
+                )
             }
             func loadToAcc(_ name: String, _ op: Instruction.AccMemoryPointerOperand) {
                 target.write("acc = \(name) \(reg(op.pointer)), \(offset(UInt64(op.offset)))")
@@ -621,14 +679,16 @@ extension Instruction {
             case .v128Const(let op):
                 target.write("\(reg(op.result)) = v128.const lo:\(hex(op.lo)) hi:\(hex(op.hi))")
             case .call(let op):
-                target.write("call \(callee(op.callee)), sp: +\(op.spAddend)")
+                target.write("call \(callee(op.callee)), args: \(reg(op.arguments))")
             case .callIndirect(let op):
-                target.write("call_indirect \(reg(op.index)), \(op.tableIndex), (func_ty id:\(op.type.id)), sp: +\(op.spAddend)")
+                target.write("call_indirect \(reg(op.index)), \(op.tableIndex), (func_ty id:\(op.type.id)), args: \(reg(op.arguments))")
             case .compilingCall(let op):
-                target.write("compiling_call \(callee(op.callee)), sp: +\(op.spAddend)")
+                target.write("compiling_call \(callee(op.callee)), args: \(reg(op.arguments))")
             case .returnCall(let op):
-                target.write("return_call \(callee(op.callee))")
+                target.write("return_call \(callee(op.callee)), args: \(reg(op.arguments)), base: \(reg(op.frameBase))")
             case .i32Load(let op): load("i32.load", op)
+            case .i32LoadMemory32(let op):
+                load("i32.load", .init(offset: UInt64(op.offset), pointer: op.pointer, result: op.result))
             case .i64Load(let op): load("i64.load", op)
             case .f32Load(let op): load("f32.load", op)
             case .f64Load(let op): load("f64.load", op)
@@ -673,6 +733,10 @@ extension Instruction {
             case .i64ShrU(let op): binop("i64.shr_u", op)
             case .i64Eq(let op): binop("i64.eq", op)
             case .i64Eqz(let op): unop("i64.eqz", op)
+            case .i64Add128(let op): binary128("i64.add128", op)
+            case .i64Sub128(let op): binary128("i64.sub128", op)
+            case .i64MulWideS(let op): mulWide("i64.mul_wide_s", op)
+            case .i64MulWideU(let op): mulWide("i64.mul_wide_u", op)
             case .i32Store(let op): store("i32.store", op)
             case .brIfNot(let op):
                 target.write("br_if_not \(reg(op.condition)), \(branchTarget(instructionOffset, Int(op.offset)))")

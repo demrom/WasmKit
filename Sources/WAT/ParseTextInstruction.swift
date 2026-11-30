@@ -313,8 +313,8 @@ func parseTextInstruction<V: InstructionVisitor>(
     case "i64.extend16_s": return { visitor throws(V.VisitorError) in return try visitor.visitUnary(.i64Extend16S) }
     case "i64.extend32_s": return { visitor throws(V.VisitorError) in return try visitor.visitUnary(.i64Extend32S) }
     case "memory.init":
-        let (dataIndex) = try expressionParser.visitMemoryInit(wat: &wat)
-        return { visitor throws(V.VisitorError) in return try visitor.visitMemoryInit(dataIndex: dataIndex) }
+        let (dataIndex, memory) = try expressionParser.visitMemoryInit(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitMemoryInit(dataIndex: dataIndex, memory: memory) }
     case "data.drop":
         let (dataIndex) = try expressionParser.visitDataDrop(wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitDataDrop(dataIndex: dataIndex) }
@@ -356,6 +356,10 @@ func parseTextInstruction<V: InstructionVisitor>(
     case "i64.trunc_sat_f32_u": return { visitor throws(V.VisitorError) in return try visitor.visitConversion(.i64TruncSatF32U) }
     case "i64.trunc_sat_f64_s": return { visitor throws(V.VisitorError) in return try visitor.visitConversion(.i64TruncSatF64S) }
     case "i64.trunc_sat_f64_u": return { visitor throws(V.VisitorError) in return try visitor.visitConversion(.i64TruncSatF64U) }
+    case "i64.add128": return { visitor throws(V.VisitorError) in return try visitor.visitWideArithmetic(.i64Add128) }
+    case "i64.sub128": return { visitor throws(V.VisitorError) in return try visitor.visitWideArithmetic(.i64Sub128) }
+    case "i64.mul_wide_s": return { visitor throws(V.VisitorError) in return try visitor.visitWideArithmetic(.i64MulWideS) }
+    case "i64.mul_wide_u": return { visitor throws(V.VisitorError) in return try visitor.visitWideArithmetic(.i64MulWideU) }
     case "atomic.fence": return { visitor throws(V.VisitorError) in return try visitor.visitAtomicFence() }
     case "i32.atomic.load":
         let (memarg) = try expressionParser.visitLoad(.i32AtomicLoad, wat: &wat)
@@ -400,160 +404,160 @@ func parseTextInstruction<V: InstructionVisitor>(
         let (memarg) = try expressionParser.visitStore(.i64AtomicStore32, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitStore(.i64AtomicStore32, memarg: memarg) }
     case "memory.atomic.notify":
-        let (memarg) = try expressionParser.visitMemoryAtomicNotify(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitMemoryAtomicNotify(memarg: memarg) }
     case "memory.atomic.wait32":
-        let (memarg) = try expressionParser.visitMemoryAtomicWait32(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitMemoryAtomicWait32(memarg: memarg) }
     case "memory.atomic.wait64":
-        let (memarg) = try expressionParser.visitMemoryAtomicWait64(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitMemoryAtomicWait64(memarg: memarg) }
     case "i32.atomic.rmw.add":
-        let (memarg) = try expressionParser.visitI32AtomicRmwAdd(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwAdd(memarg: memarg) }
     case "i64.atomic.rmw.add":
-        let (memarg) = try expressionParser.visitI64AtomicRmwAdd(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwAdd(memarg: memarg) }
     case "i32.atomic.rmw8.add_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8AddU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8AddU(memarg: memarg) }
     case "i32.atomic.rmw16.add_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16AddU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16AddU(memarg: memarg) }
     case "i64.atomic.rmw8.add_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8AddU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8AddU(memarg: memarg) }
     case "i64.atomic.rmw16.add_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16AddU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16AddU(memarg: memarg) }
     case "i64.atomic.rmw32.add_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32AddU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32AddU(memarg: memarg) }
     case "i32.atomic.rmw.sub":
-        let (memarg) = try expressionParser.visitI32AtomicRmwSub(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwSub(memarg: memarg) }
     case "i64.atomic.rmw.sub":
-        let (memarg) = try expressionParser.visitI64AtomicRmwSub(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwSub(memarg: memarg) }
     case "i32.atomic.rmw8.sub_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8SubU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8SubU(memarg: memarg) }
     case "i32.atomic.rmw16.sub_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16SubU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16SubU(memarg: memarg) }
     case "i64.atomic.rmw8.sub_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8SubU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8SubU(memarg: memarg) }
     case "i64.atomic.rmw16.sub_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16SubU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16SubU(memarg: memarg) }
     case "i64.atomic.rmw32.sub_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32SubU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32SubU(memarg: memarg) }
     case "i32.atomic.rmw.and":
-        let (memarg) = try expressionParser.visitI32AtomicRmwAnd(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwAnd(memarg: memarg) }
     case "i64.atomic.rmw.and":
-        let (memarg) = try expressionParser.visitI64AtomicRmwAnd(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwAnd(memarg: memarg) }
     case "i32.atomic.rmw8.and_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8AndU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8AndU(memarg: memarg) }
     case "i32.atomic.rmw16.and_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16AndU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16AndU(memarg: memarg) }
     case "i64.atomic.rmw8.and_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8AndU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8AndU(memarg: memarg) }
     case "i64.atomic.rmw16.and_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16AndU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16AndU(memarg: memarg) }
     case "i64.atomic.rmw32.and_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32AndU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32AndU(memarg: memarg) }
     case "i32.atomic.rmw.or":
-        let (memarg) = try expressionParser.visitI32AtomicRmwOr(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwOr(memarg: memarg) }
     case "i64.atomic.rmw.or":
-        let (memarg) = try expressionParser.visitI64AtomicRmwOr(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwOr(memarg: memarg) }
     case "i32.atomic.rmw8.or_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8OrU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8OrU(memarg: memarg) }
     case "i32.atomic.rmw16.or_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16OrU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16OrU(memarg: memarg) }
     case "i64.atomic.rmw8.or_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8OrU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8OrU(memarg: memarg) }
     case "i64.atomic.rmw16.or_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16OrU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16OrU(memarg: memarg) }
     case "i64.atomic.rmw32.or_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32OrU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32OrU(memarg: memarg) }
     case "i32.atomic.rmw.xor":
-        let (memarg) = try expressionParser.visitI32AtomicRmwXor(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwXor(memarg: memarg) }
     case "i64.atomic.rmw.xor":
-        let (memarg) = try expressionParser.visitI64AtomicRmwXor(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwXor(memarg: memarg) }
     case "i32.atomic.rmw8.xor_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8XorU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8XorU(memarg: memarg) }
     case "i32.atomic.rmw16.xor_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16XorU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16XorU(memarg: memarg) }
     case "i64.atomic.rmw8.xor_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8XorU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8XorU(memarg: memarg) }
     case "i64.atomic.rmw16.xor_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16XorU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16XorU(memarg: memarg) }
     case "i64.atomic.rmw32.xor_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32XorU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32XorU(memarg: memarg) }
     case "i32.atomic.rmw.xchg":
-        let (memarg) = try expressionParser.visitI32AtomicRmwXchg(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwXchg(memarg: memarg) }
     case "i64.atomic.rmw.xchg":
-        let (memarg) = try expressionParser.visitI64AtomicRmwXchg(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwXchg(memarg: memarg) }
     case "i32.atomic.rmw8.xchg_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8XchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8XchgU(memarg: memarg) }
     case "i32.atomic.rmw16.xchg_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16XchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16XchgU(memarg: memarg) }
     case "i64.atomic.rmw8.xchg_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8XchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8XchgU(memarg: memarg) }
     case "i64.atomic.rmw16.xchg_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16XchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16XchgU(memarg: memarg) }
     case "i64.atomic.rmw32.xchg_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32XchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32XchgU(memarg: memarg) }
     case "i32.atomic.rmw.cmpxchg":
-        let (memarg) = try expressionParser.visitI32AtomicRmwCmpxchg(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmwCmpxchg(memarg: memarg) }
     case "i64.atomic.rmw.cmpxchg":
-        let (memarg) = try expressionParser.visitI64AtomicRmwCmpxchg(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 3, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmwCmpxchg(memarg: memarg) }
     case "i32.atomic.rmw8.cmpxchg_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw8CmpxchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw8CmpxchgU(memarg: memarg) }
     case "i32.atomic.rmw16.cmpxchg_u":
-        let (memarg) = try expressionParser.visitI32AtomicRmw16CmpxchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI32AtomicRmw16CmpxchgU(memarg: memarg) }
     case "i64.atomic.rmw8.cmpxchg_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw8CmpxchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 0, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw8CmpxchgU(memarg: memarg) }
     case "i64.atomic.rmw16.cmpxchg_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw16CmpxchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 1, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw16CmpxchgU(memarg: memarg) }
     case "i64.atomic.rmw32.cmpxchg_u":
-        let (memarg) = try expressionParser.visitI64AtomicRmw32CmpxchgU(wat: &wat)
+        let memarg = try expressionParser.memArg(naturalAlignment: 2, wat: &wat)
         return { visitor throws(V.VisitorError) in return try visitor.visitI64AtomicRmw32CmpxchgU(memarg: memarg) }
     case "v128.load":
         let (memarg) = try expressionParser.visitLoad(.v128Load, wat: &wat)
@@ -887,6 +891,76 @@ func parseTextInstruction<V: InstructionVisitor>(
     case "i16x8.relaxed_q15mulr_s": return { visitor throws(V.VisitorError) in return try visitor.visitSimd(.i16x8RelaxedQ15MulrS) }
     case "i16x8.relaxed_dot_i8x16_i7x16_s": return { visitor throws(V.VisitorError) in return try visitor.visitSimd(.i16x8RelaxedDotI8X16I7X16S) }
     case "i32x4.relaxed_dot_i8x16_i7x16_add_s": return { visitor throws(V.VisitorError) in return try visitor.visitSimd(.i32x4RelaxedDotI8X16I7X16AddS) }
+    case "ref.i31": return { visitor throws(V.VisitorError) in return try visitor.visitRefI31() }
+    case "i31.get_s": return { visitor throws(V.VisitorError) in return try visitor.visitI31GetS() }
+    case "i31.get_u": return { visitor throws(V.VisitorError) in return try visitor.visitI31GetU() }
+    case "struct.new":
+        let (typeIndex) = try expressionParser.visitStructNew(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitStructNew(typeIndex: typeIndex) }
+    case "struct.new_default":
+        let (typeIndex) = try expressionParser.visitStructNewDefault(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitStructNewDefault(typeIndex: typeIndex) }
+    case "struct.get":
+        let (typeIndex, fieldIndex) = try expressionParser.visitStructGet(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitStructGet(typeIndex: typeIndex, fieldIndex: fieldIndex) }
+    case "struct.get_s":
+        let (typeIndex, fieldIndex) = try expressionParser.visitStructGetS(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitStructGetS(typeIndex: typeIndex, fieldIndex: fieldIndex) }
+    case "struct.get_u":
+        let (typeIndex, fieldIndex) = try expressionParser.visitStructGetU(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitStructGetU(typeIndex: typeIndex, fieldIndex: fieldIndex) }
+    case "struct.set":
+        let (typeIndex, fieldIndex) = try expressionParser.visitStructSet(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitStructSet(typeIndex: typeIndex, fieldIndex: fieldIndex) }
+    case "array.new":
+        let (typeIndex) = try expressionParser.visitArrayNew(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayNew(typeIndex: typeIndex) }
+    case "array.new_default":
+        let (typeIndex) = try expressionParser.visitArrayNewDefault(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayNewDefault(typeIndex: typeIndex) }
+    case "array.new_fixed":
+        let (typeIndex, size) = try expressionParser.visitArrayNewFixed(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayNewFixed(typeIndex: typeIndex, size: size) }
+    case "array.get":
+        let (typeIndex) = try expressionParser.visitArrayGet(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayGet(typeIndex: typeIndex) }
+    case "array.get_s":
+        let (typeIndex) = try expressionParser.visitArrayGetS(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayGetS(typeIndex: typeIndex) }
+    case "array.get_u":
+        let (typeIndex) = try expressionParser.visitArrayGetU(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayGetU(typeIndex: typeIndex) }
+    case "array.set":
+        let (typeIndex) = try expressionParser.visitArraySet(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArraySet(typeIndex: typeIndex) }
+    case "array.len": return { visitor throws(V.VisitorError) in return try visitor.visitArrayLen() }
+    case "ref.eq": return { visitor throws(V.VisitorError) in return try visitor.visitRefEq() }
+    case "any.convert_extern": return { visitor throws(V.VisitorError) in return try visitor.visitAnyConvertExtern() }
+    case "extern.convert_any": return { visitor throws(V.VisitorError) in return try visitor.visitExternConvertAny() }
+    case "array.new_data":
+        let (typeIndex, dataIndex) = try expressionParser.visitArrayNewData(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayNewData(typeIndex: typeIndex, dataIndex: dataIndex) }
+    case "array.new_elem":
+        let (typeIndex, elemIndex) = try expressionParser.visitArrayNewElem(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayNewElem(typeIndex: typeIndex, elemIndex: elemIndex) }
+    case "array.fill":
+        let (typeIndex) = try expressionParser.visitArrayFill(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayFill(typeIndex: typeIndex) }
+    case "array.copy":
+        let (destType, srcType) = try expressionParser.visitArrayCopy(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayCopy(destType: destType, srcType: srcType) }
+    case "array.init_data":
+        let (typeIndex, dataIndex) = try expressionParser.visitArrayInitData(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayInitData(typeIndex: typeIndex, dataIndex: dataIndex) }
+    case "array.init_elem":
+        let (typeIndex, elemIndex) = try expressionParser.visitArrayInitElem(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitArrayInitElem(typeIndex: typeIndex, elemIndex: elemIndex) }
+    case "br_on_cast":
+        let (relativeDepth, castFrom, castTo) = try expressionParser.visitBrOnCast(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitBrOnCast(relativeDepth: relativeDepth, castFrom: castFrom, castTo: castTo) }
+    case "br_on_cast_fail":
+        let (relativeDepth, castFrom, castTo) = try expressionParser.visitBrOnCastFail(wat: &wat)
+        return { visitor throws(V.VisitorError) in return try visitor.visitBrOnCastFail(relativeDepth: relativeDepth, castFrom: castFrom, castTo: castTo) }
     default: return nil
     }
 }

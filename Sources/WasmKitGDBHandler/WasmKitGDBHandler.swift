@@ -106,11 +106,11 @@
         /// the only way to refuse a request the target understands but cannot answer.
         private static let errorReply = GDBTargetResponse.Kind.error(0x45)
 
-        /// Error code for refused memory reads, matching debugserver.
-        private static let memoryReadFailed: UInt8 = 0x08
+        /// Error code for refused reads, matching debugserver.
+        private static let readFailed: UInt8 = 0x08
 
-        /// Error code for refused memory writes, matching debugserver.
-        private static let memoryWriteFailed: UInt8 = 0x09
+        /// Error code for refused writes, matching debugserver.
+        private static let writeFailed: UInt8 = 0x09
 
         private var memoryView: DebuggerMemoryView
         /// User-set breakpoints, keyed by the address the debugger host
@@ -278,9 +278,12 @@
             return (addressInProtocolSpace, bytes)
         }
 
-        /// Matches on the resolved address that caused the trap, rather than the reported address.
+        /// Whether the stop is a hit of a breakpoint the host asked for at the reported address. A stop's
+        /// bytecode can implement several Wasm instructions, and a step through them passes over the
+        /// others without any breakpoint having been hit; a step that arrives at a breakpoint has not
+        /// hit it yet either.
         private func isStoppedAtUserBreakpoint(_ breakpoint: Debugger.BreakpointState) -> Bool {
-            self.userBreakpoints.contains { $0.value == breakpoint.wasmPc }
+            breakpoint.isBreakpointHit && self.userBreakpoints[breakpoint.reportedPc] == breakpoint.wasmPc
         }
 
         var currentThreadStopInfo: GDBTargetResponse.Kind {
@@ -440,7 +443,7 @@
                     )
                 } catch {
                     logger.debug("memory read `\(command.arguments)` failed: \(error)")
-                    responseKind = .error(Self.memoryReadFailed)
+                    responseKind = .error(Self.readFailed)
                 }
 
             case .writeMemory:
@@ -454,7 +457,7 @@
                     responseKind = .ok
                 } catch {
                     logger.debug("memory write `\(command.arguments)` failed: \(error)")
-                    responseKind = .error(Self.memoryWriteFailed)
+                    responseKind = .error(Self.writeFailed)
                 }
 
             case .wasmCallStack:
@@ -541,9 +544,14 @@
                     throw Error.unknownWasmLocalArguments(command.arguments)
                 }
 
-                responseKind = .hexEncodedBinary(
-                    try self.debugger.getLocal(frameIndex: frameIndex, localIndex: localIndex).littleEndianBytes
-                )
+                do {
+                    responseKind = .hexEncodedBinary(
+                        try self.debugger.getLocal(frameIndex: frameIndex, localIndex: localIndex).littleEndianBytes
+                    )
+                } catch {
+                    logger.debug("local read `\(command.arguments)` failed: \(error)")
+                    responseKind = .error(Self.readFailed)
+                }
 
             case .wasmGlobal:
                 guard let request = WasmGlobalRequest(arguments: command.arguments) else {
@@ -556,9 +564,14 @@
                 if let instance = request.instance, instance != DebuggerMemoryView.moduleInstanceID {
                     responseKind = Self.errorReply
                 } else {
-                    responseKind = .hexEncodedBinary(
-                        try self.debugger.getGlobal(index: request.globalIndex).littleEndianBytes
-                    )
+                    do {
+                        responseKind = .hexEncodedBinary(
+                            try self.debugger.getGlobal(index: request.globalIndex).littleEndianBytes
+                        )
+                    } catch {
+                        logger.debug("global read `\(command.arguments)` failed: \(error)")
+                        responseKind = .error(Self.readFailed)
+                    }
                 }
 
             case .memoryRegionInfo:

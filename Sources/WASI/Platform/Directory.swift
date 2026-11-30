@@ -149,6 +149,23 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
     }
 
+    #if os(iOS)
+        private func renameParent(path: String) throws -> SplitPath {
+            guard let (parent, basename) = splitParent(path: path) else {
+                throw WASIAbi.Errno.ENOENT
+            }
+            let parentPath = parent.isEmpty ? "." : parent.string
+            guard confinesPaths || !usesLegacyTTY(parentPath) else {
+                throw WASIAbi.Errno.ENOTDIR
+            }
+            let parentFd = try openFile(
+                symlinkFollow: true, path: parentPath,
+                oflags: .DIRECTORY, accessMode: .read, fdflags: []
+            )
+            return SplitPath(parentFd: parentFd, basename: basename.string, isTemporary: true)
+        }
+    #endif
+
     func rename(from sourcePath: String, toDir newDir: any WASIDir, to destPath: String) throws {
         guard let newDir = newDir as? Self else {
             throw WASIAbi.Errno.EBADF
@@ -163,12 +180,17 @@ extension DirEntry: WASIDir, FdWASIEntry {
         let oldPath = SandboxPrimitives.stripDirSuffix(sourcePath)
         let newPath = SandboxPrimitives.stripDirSuffix(destPath)
 
+        #if os(iOS)
+        let sourceResult = try renameParent(path: oldPath)
+        let destResult = try newDir.renameParent(path: newPath)
+        #else
         let sourceResult = try SandboxPrimitives.openParent(
             start: fd, path: oldPath
         )
         let destResult = try SandboxPrimitives.openParent(
             start: newDir.fd, path: newPath
         )
+        #endif
         try sourceResult.withFields { sourceDir, sourceBasename in
             try destResult.withFields { destDir, destBasename in
                 // Re-append a slash if the original path had one
