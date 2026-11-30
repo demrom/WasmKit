@@ -109,15 +109,15 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
         }
     }
 
-    mutating func parseElemExprList(visitor: inout Visitor, wat: inout Wat) throws(WatParserError) {
+    mutating func parseElemExprList(visitor: inout Visitor, wat: inout Wat) throws(WatParserError) where Visitor == ElementExprCollector {
         while true {
-            let needRightParen = try parser.takeParenBlockStart("item")
-            guard try instruction(visitor: &visitor, wat: &wat) else {
+            if try parser.takeParenBlockStart("item") {
+                try parse(visitor: &visitor, wat: &wat)
+                try parser.expect(.rightParen)
+            } else if try !instruction(visitor: &visitor, wat: &wat) {
                 break
             }
-            if needRightParen {
-                try parser.expect(.rightParen)
-            }
+            visitor.finishItem()
         }
     }
 
@@ -128,6 +128,11 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
         // WAST allows extra const value instruction
         if try parser.takeParenBlockStart("ref.extern") {
             try visitor.visitRefExtern(value: parser.expectUnsignedInt())
+            try parser.expect(.rightParen)
+            return true
+        }
+        if try parser.takeParenBlockStart("ref.host") {
+            try visitor.visitRefHost(value: parser.expectUnsignedInt())
             try parser.expect(.rightParen)
             return true
         }
@@ -160,7 +165,7 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
             return nil
         }
 
-        // Relaxed-SIMD `(either <result>…)`: a non-deterministic expectation matching any candidate.
+        // Relaxed-SIMD `(either <result>...)`: a non-deterministic expectation matching any candidate.
         if try parser.takeParenBlockStart("either") {
             var candidates: [WASTExpectValue] = []
             while let candidate = try parseWastExpectValue() {
@@ -268,6 +273,22 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
             try parser.expect(.rightParen)
             return .refExtern(value: nil)
         }
+        if try parser.takeParenBlockStart("ref.i31"), try parser.isEndOfParen() {
+            try parser.expect(.rightParen)
+            return .refI31
+        }
+        if try parser.takeParenBlockStart("ref.struct"), try parser.isEndOfParen() {
+            try parser.expect(.rightParen)
+            return .refStruct
+        }
+        if try parser.takeParenBlockStart("ref.array"), try parser.isEndOfParen() {
+            try parser.expect(.rightParen)
+            return .refArray
+        }
+        if try parser.takeParenBlockStart("ref.eq"), try parser.isEndOfParen() {
+            try parser.expect(.rightParen)
+            return .refEq
+        }
         parser = initialParser
         return nil
     }
@@ -310,68 +331,63 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
             }
             try parser.expect(.leftParen)
             let keyword = try parser.expectKeyword()
+            if keyword == "if" {
+                foldedStack.append(try foldedIf(visitor: &visitor, wat: &wat))
+                continue
+            }
             let visit = try parseTextInstruction(keyword: keyword, wat: &wat)
             let suspense: Suspense
             switch keyword {
-            case "if":
-                // Special handling for "if" because of its special order
-                // Usually given (A (B) (C (D)) (E)), we visit B, D, C, E, A
-                // But for "if" (if (B) (then (C (D))) (else (E))), we want to visit B, "if", D, C, E
-
-                // Condition may be absent
-                if try !parser.takeParenBlockStart("then") {
-                    // Visit condition instructions
-                    while true {
-                        guard try foldedInstruction(visitor: &visitor, wat: &wat) else {
-                            break
-                        }
-                        if try parser.takeParenBlockStart("then") {
-                            break
-                        }
-                    }
-                }
-                // Visit "if"
-                _ = try visit(&visitor)
-                // Visit "then" block
-                try parse(visitor: &visitor, wat: &wat)
-                try parser.expect(.rightParen)
-                // Visit "else" block if present
-                if try parser.takeParenBlockStart("else") {
-                    // Visit only when "else" block has child expr
-                    if try parser.peek(.rightParen) == nil {
-                        _ = try visitor.visitElse()
-                        try parse(visitor: &visitor, wat: &wat)
-                    }
-                    try parser.expect(.rightParen)
-                }
-                suspense = Suspense(visit: { visitor, this throws(WatParserError) in
-                    // An unfolded `end` inside the folded block already popped this
-                    // label, which means the source has a surplus `end`.
-                    guard this.labelStack.pop() else {
-                        throw WatParserError("unexpected `end`: no block is open here", location: nil)
-                    }
-                    return try visitor.visitEnd()
-                })
             case "block", "loop", "try_table":
                 // Visit the block instruction itself
                 _ = try visit(&visitor)
                 // Visit child expr here because folded "block", "loop", and "try_table"
                 // allows unfolded child instructions unlike others.
                 try parse(visitor: &visitor, wat: &wat)
-                suspense = Suspense(visit: { visitor, this throws(WatParserError) in
-                    // An unfolded `end` inside the folded block already popped this
-                    // label, which means the source has a surplus `end`.
-                    guard this.labelStack.pop() else {
-                        throw WatParserError("unexpected `end`: no block is open here", location: nil)
-                    }
-                    return try visitor.visitEnd()
-                })
+                suspense = Self.blockEnd
             default:
                 suspense = Suspense(visit: { visitor, _ throws(WatParserError) in try visit(&visitor) })
             }
             foldedStack.append(suspense)
         } while !foldedStack.isEmpty
         return true
+    }
+
+    private mutating func foldedIf(visitor: inout Visitor, wat: inout Wat) throws(WatParserError) -> Suspense {
+        let label = try parser.takeId()
+        let type = try blockType(wat: &wat)
+        while try !parser.takeParenBlockStart("then") {
+            guard try foldedInstruction(visitor: &visitor, wat: &wat) else {
+                throw WatParserError(
+                    "expected a folded instruction or `(then ...)` in a folded `if`", location: parser.lexer.location())
+            }
+        }
+        // The label precedes the condition in the text but is in scope only in the `then` and `else` bodies.
+        pushLabel(label)
+        try visitor.visitIf(blockType: type)
+        try parse(visitor: &visitor, wat: &wat)
+        try parser.expect(.rightParen)
+        if try parser.takeParenBlockStart("else") {
+            if try parser.peek(.rightParen) == nil {
+                _ = try visitor.visitElse()
+                try parse(visitor: &visitor, wat: &wat)
+            }
+            try parser.expect(.rightParen)
+        }
+        guard try parser.peek(.rightParen) != nil else {
+            throw WatParserError("expected `)` to close the folded `if`", location: parser.lexer.location())
+        }
+        return Self.blockEnd
+    }
+
+    private static var blockEnd: Suspense {
+        Suspense(visit: { visitor, this throws(WatParserError) in
+            // An unfolded `end` inside the folded block already popped this label.
+            guard this.labelStack.pop() else {
+                throw WatParserError("unexpected `end`: no block is open here", location: nil)
+            }
+            return try visitor.visitEnd()
+        })
     }
 
     /// Parse a single instruction without consuming the surrounding parentheses and instruction keyword.
@@ -392,10 +408,25 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
                     return try visitor.visitSelect()
                 }
             }
+        case "ref.test":
+            let type = try withWatParser({ parser throws(WatParserError) in try parser.refType() }).resolve(wat.types)
+            return { visitor in
+                try visitor.visitRefTest(type.isNullable ? .refTestNull : .refTest, type: type.heapType)
+            }
+        case "ref.cast":
+            let type = try withWatParser({ parser throws(WatParserError) in try parser.refType() }).resolve(wat.types)
+            return { visitor in
+                try visitor.visitRefCast(type.isNullable ? .refCastNull : .refCast, type: type.heapType)
+            }
         case "else":
             // This path should not be reached when parsing folded "if" instruction.
             // It should be separately handled in foldedInstruction().
             try checkRepeatedLabelConsistency()
+            // An empty `else` means the same as none. Leave it out, as the folded form does
+            // and as wast2json does, so both encode the same bytes.
+            if try parser.peekKeyword() == "end" {
+                return { _ in }
+            }
             return { visitor in
                 return try visitor.visitElse()
             }
@@ -436,6 +467,33 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
     private mutating func functionIndex(wat: inout Wat) throws(WatParserError) -> UInt32 {
         let funcUse = try parser.expectIndexOrId()
         return UInt32(try wat.functionsMap.resolve(use: funcUse).index)
+    }
+
+    private mutating func typeIndex(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        let use = try parser.expectIndexOrId()
+        return UInt32(try wat.types.resolve(use: use).index)
+    }
+
+    private mutating func structField(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        let (type, typeIndex) = try wat.types.nameMapping.resolve(use: try parser.expectIndexOrId())
+        let fieldUse = try parser.expectIndexOrId()
+        switch fieldUse {
+        case .index(let fieldIndex, _):
+            return (UInt32(typeIndex), fieldIndex)
+        case .id(let name, let location):
+            guard let fieldIndex = type.fieldNames[name.value] else {
+                throw WatParserError("unknown field \(name.value)", location: location)
+            }
+            return (UInt32(typeIndex), UInt32(fieldIndex))
+        }
+    }
+
+    private mutating func requiredDataIndex(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        UInt32(try wat.data.resolve(use: try parser.expectIndexOrId()).index)
+    }
+
+    private mutating func requiredElementIndex(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        UInt32(try wat.elementsMap.resolve(use: try parser.expectIndexOrId()).index)
     }
 
     private mutating func memoryIndex(wat: inout Wat) throws(WatParserError) -> UInt32 {
@@ -497,14 +555,38 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
             return .externRef
         } else if try parser.takeKeyword("exn") {
             return .exnRef
+        } else if try parser.takeKeyword("any") {
+            return .abstract(.any)
+        } else if try parser.takeKeyword("eq") {
+            return .abstract(.eq)
+        } else if try parser.takeKeyword("i31") {
+            return .abstract(.i31)
+        } else if try parser.takeKeyword("struct") {
+            return .abstract(.structRef)
+        } else if try parser.takeKeyword("array") {
+            return .abstract(.arrayRef)
+        } else if try parser.takeKeyword("none") {
+            return .abstract(.noneRef)
+        } else if try parser.takeKeyword("noextern") {
+            return .abstract(.noExtern)
+        } else if try parser.takeKeyword("nofunc") {
+            return .abstract(.noFunc)
+        } else if try parser.takeKeyword("noexn") {
+            return .abstract(.noExn)
         } else if let id = try parser.takeIndexOrId() {
             let (_, index) = try wat.types.resolve(use: id)
             return .concrete(typeIndex: UInt32(index))
         }
-        throw WatParserError("expected \"func\", \"extern\", \"exn\" or type index", location: parser.lexer.location())
+        throw WatParserError("expected heap type", location: parser.lexer.location())
     }
 
-    private mutating func memArg(defaultAlign: UInt32) throws(WatParserError) -> MemArg {
+    /// Parses an optional memory index or name, then the memarg's `offset=` and `align=`.
+    /// `align` defaults to `naturalAlignment`, in log2 form.
+    mutating func memArg(naturalAlignment: Int, wat: inout Wat) throws(WatParserError) -> MemArg {
+        try memArg(naturalAlignment: naturalAlignment, memory: memoryIndex(wat: &wat))
+    }
+
+    private mutating func memArg(naturalAlignment: Int, memory: UInt32) throws(WatParserError) -> MemArg {
         var offset: UInt64 = 0
         let offsetPrefix = "offset="
         if let maybeOffset = try parser.peekKeyword(), maybeOffset.starts(with: offsetPrefix) {
@@ -516,7 +598,7 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
                 throw WatParserError("memory offset must be less than or equal to \(UInt32.max)", location: subParser.lexer.location())
             }
         }
-        var align: UInt32 = defaultAlign
+        var align = UInt32(naturalAlignment)
         let alignPrefix = "align="
         if let maybeAlign = try parser.peekKeyword(), maybeAlign.starts(with: alignPrefix) {
             try parser.consume()
@@ -528,45 +610,29 @@ struct ExpressionParser<Visitor: InstructionVisitor> where Visitor.VisitorError 
             }
             align = UInt32(rawAlign.trailingZeroBitCount)
         }
-        return MemArg(offset: offset, align: align)
-    }
-
-    private mutating func visitLoad(defaultAlign: UInt32) throws(WatParserError) -> MemArg {
-        return try memArg(defaultAlign: defaultAlign)
-    }
-
-    private mutating func visitStore(defaultAlign: UInt32) throws(WatParserError) -> MemArg {
-        return try memArg(defaultAlign: defaultAlign)
+        return MemArg(offset: offset, align: align, memory: memory)
     }
 }
 
 extension ExpressionParser {
     mutating func visitBlock(wat: inout Wat) throws(WatParserError) -> BlockType {
-        let label = try parser.takeId()
-        self.labelStack.push(label)
-        if let label {
-            collectedLabelNames.append((nextLabelIndex, label.value))
-        }
-        nextLabelIndex += 1
+        pushLabel(try parser.takeId())
         return try blockType(wat: &wat)
     }
     mutating func visitLoop(wat: inout Wat) throws(WatParserError) -> BlockType {
-        let label = try parser.takeId()
-        self.labelStack.push(label)
-        if let label {
-            collectedLabelNames.append((nextLabelIndex, label.value))
-        }
-        nextLabelIndex += 1
+        pushLabel(try parser.takeId())
         return try blockType(wat: &wat)
     }
     mutating func visitIf(wat: inout Wat) throws(WatParserError) -> BlockType {
-        let label = try parser.takeId()
-        self.labelStack.push(label)
+        pushLabel(try parser.takeId())
+        return try blockType(wat: &wat)
+    }
+    private mutating func pushLabel(_ label: Name?) {
+        labelStack.push(label)
         if let label {
             collectedLabelNames.append((nextLabelIndex, label.value))
         }
         nextLabelIndex += 1
-        return try blockType(wat: &wat)
     }
     mutating func visitBr(wat: inout Wat) throws(WatParserError) -> UInt32 {
         return try labelIndex()
@@ -589,8 +655,7 @@ extension ExpressionParser {
         return UInt32(try wat.functionsMap.resolve(use: use).index)
     }
     mutating func visitCallRef(wat: inout Wat) throws(WatParserError) -> UInt32 {
-        let use = try parser.expectIndexOrId()
-        return UInt32(try wat.types.resolve(use: use).index)
+        return try typeIndex(wat: &wat)
     }
     mutating func visitReturnCallRef(wat: inout Wat) throws(WatParserError) -> UInt32 {
         return try visitCallRef(wat: &wat)
@@ -631,7 +696,7 @@ extension ExpressionParser {
         // Push the try_table's label AFTER parsing catch clauses, since catch clause
         // labels are resolved from the enclosing scope (the try_table's own label
         // is only in scope for the body instructions).
-        self.labelStack.push(label)
+        pushLabel(label)
         return (bt, TryCatch(catches: catches))
     }
     mutating func visitBrOnNull(wat: inout Wat) throws(WatParserError) -> UInt32 {
@@ -639,6 +704,77 @@ extension ExpressionParser {
     }
     mutating func visitBrOnNonNull(wat: inout Wat) throws(WatParserError) -> UInt32 {
         return try labelIndex()
+    }
+    mutating func visitBrOnCast(wat: inout Wat) throws(WatParserError) -> (relativeDepth: UInt32, castFrom: ReferenceType, castTo: ReferenceType) {
+        let relativeDepth = try labelIndex()
+        let castFrom = try withWatParser({ parser throws(WatParserError) in try parser.refType() }).resolve(wat.types)
+        let castTo = try withWatParser({ parser throws(WatParserError) in try parser.refType() }).resolve(wat.types)
+        return (relativeDepth, castFrom, castTo)
+    }
+    mutating func visitBrOnCastFail(wat: inout Wat) throws(WatParserError) -> (relativeDepth: UInt32, castFrom: ReferenceType, castTo: ReferenceType) {
+        return try visitBrOnCast(wat: &wat)
+    }
+    mutating func visitStructNew(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitStructNewDefault(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitStructGet(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        return try structField(wat: &wat)
+    }
+    mutating func visitStructGetS(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        return try structField(wat: &wat)
+    }
+    mutating func visitStructGetU(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        return try structField(wat: &wat)
+    }
+    mutating func visitStructSet(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        return try structField(wat: &wat)
+    }
+    mutating func visitArrayNew(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArrayNewDefault(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArrayNewFixed(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, size: UInt32) {
+        let typeIndex = try self.typeIndex(wat: &wat)
+        let size = try parser.expectUnsignedInt(UInt32.self)
+        return (typeIndex, size)
+    }
+    mutating func visitArrayGet(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArrayGetS(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArrayGetU(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArraySet(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArrayNewData(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, dataIndex: UInt32) {
+        let typeIndex = try self.typeIndex(wat: &wat)
+        return (typeIndex, try requiredDataIndex(wat: &wat))
+    }
+    mutating func visitArrayNewElem(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, elemIndex: UInt32) {
+        let typeIndex = try self.typeIndex(wat: &wat)
+        return (typeIndex, try requiredElementIndex(wat: &wat))
+    }
+    mutating func visitArrayFill(wat: inout Wat) throws(WatParserError) -> UInt32 {
+        return try typeIndex(wat: &wat)
+    }
+    mutating func visitArrayCopy(wat: inout Wat) throws(WatParserError) -> (destType: UInt32, srcType: UInt32) {
+        let destType = try typeIndex(wat: &wat)
+        return (destType, try typeIndex(wat: &wat))
+    }
+    mutating func visitArrayInitData(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, dataIndex: UInt32) {
+        return try visitArrayNewData(wat: &wat)
+    }
+    mutating func visitArrayInitElem(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, elemIndex: UInt32) {
+        return try visitArrayNewElem(wat: &wat)
     }
     mutating func visitCallIndirect(wat: inout Wat) throws(WatParserError) -> (typeIndex: UInt32, tableIndex: UInt32) {
         let tableIndex: UInt32
@@ -676,166 +812,10 @@ extension ExpressionParser {
         return try globalIndex(wat: &wat)
     }
     mutating func visitLoad(_ load: Instruction.Load, wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: UInt32(load.naturalAlignment))
+        return try memArg(naturalAlignment: load.naturalAlignment, wat: &wat)
     }
     mutating func visitStore(_ store: Instruction.Store, wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitStore(defaultAlign: UInt32(store.naturalAlignment))
-    }
-    mutating func visitMemoryAtomicNotify(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitMemoryAtomicWait32(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitMemoryAtomicWait64(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmwAdd(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwAdd(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8AddU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16AddU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8AddU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16AddU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32AddU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI32AtomicRmwSub(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwSub(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8SubU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16SubU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8SubU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16SubU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32SubU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI32AtomicRmwAnd(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwAnd(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8AndU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16AndU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8AndU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16AndU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32AndU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI32AtomicRmwOr(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwOr(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8OrU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16OrU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8OrU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16OrU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32OrU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI32AtomicRmwXor(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwXor(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8XorU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16XorU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8XorU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16XorU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32XorU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI32AtomicRmwXchg(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwXchg(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8XchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16XchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8XchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16XchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32XchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI32AtomicRmwCmpxchg(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
-    }
-    mutating func visitI64AtomicRmwCmpxchg(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 3)
-    }
-    mutating func visitI32AtomicRmw8CmpxchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI32AtomicRmw16CmpxchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw8CmpxchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 0)
-    }
-    mutating func visitI64AtomicRmw16CmpxchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 1)
-    }
-    mutating func visitI64AtomicRmw32CmpxchgU(wat: inout Wat) throws(WatParserError) -> MemArg {
-        return try visitLoad(defaultAlign: 2)
+        return try memArg(naturalAlignment: store.naturalAlignment, wat: &wat)
     }
     mutating func visitMemorySize(wat: inout Wat) throws(WatParserError) -> UInt32 {
         return try memoryIndex(wat: &wat)
@@ -936,14 +916,27 @@ extension ExpressionParser {
         return try parser.expectUnsignedInt(UInt8.self)
     }
     mutating func visitSimdMemLane(_ op: Instruction.SimdMemLane, wat: inout Wat) throws(WatParserError) -> (memarg: MemArg, lane: UInt8) {
-        let defaultAlign: UInt32
-        switch op {
-        case .v128Load8Lane, .v128Store8Lane: defaultAlign = 0
-        case .v128Load16Lane, .v128Store16Lane: defaultAlign = 1
-        case .v128Load32Lane, .v128Store32Lane: defaultAlign = 2
-        case .v128Load64Lane, .v128Store64Lane: defaultAlign = 3
+        // A leading integer is the memory index only if the lane or the memarg
+        // follows it: `v128.load8_lane 1 1` names memory 1, `v128.load8_lane 1`
+        // only lane 1 of memory 0.
+        var memory: UInt32 = 0
+        if try parser.peek(.id) != nil {
+            memory = try memoryIndex(wat: &wat)
+        } else {
+            var lookahead = parser
+            if try lookahead.takeUnsignedInt(UInt32.self) != nil {
+                var isMemoryIndex = false
+                if case .integer = try lookahead.peek()?.kind {
+                    isMemoryIndex = true
+                } else if let keyword = try lookahead.peekKeyword() {
+                    isMemoryIndex = keyword.starts(with: "offset=") || keyword.starts(with: "align=")
+                }
+                if isMemoryIndex {
+                    memory = try memoryIndex(wat: &wat)
+                }
+            }
         }
-        let memarg = try memArg(defaultAlign: defaultAlign)
+        let memarg = try memArg(naturalAlignment: op.naturalAlignment, memory: memory)
         let lane = try parser.expectUnsignedInt(UInt8.self)
         return (memarg: memarg, lane: lane)
     }
@@ -953,8 +946,23 @@ extension ExpressionParser {
     mutating func visitRefFunc(wat: inout Wat) throws(WatParserError) -> UInt32 {
         return try functionIndex(wat: &wat)
     }
-    mutating func visitMemoryInit(wat: inout Wat) throws(WatParserError) -> UInt32 {
-        return try dataIndex(wat: &wat)
+    mutating func visitMemoryInit(wat: inout Wat) throws(WatParserError) -> (dataIndex: UInt32, memory: UInt32) {
+        // Two styles; when both indices are present the memory index is first:
+        //   memory.init $dataidx
+        //   memory.init $memidx $dataidx
+        let dataUse: Parser.IndexOrId
+        let memoryUse: Parser.IndexOrId?
+        let use1 = try parser.expectIndexOrId()
+        if let use2 = try parser.takeIndexOrId() {
+            dataUse = use2
+            memoryUse = use1
+        } else {
+            dataUse = use1
+            memoryUse = nil
+        }
+        let memory = try memoryUse.map { use throws(WatParserError) in UInt32(try wat.memories.resolve(use: use).index) } ?? 0
+        let dataIndex = UInt32(try wat.data.resolve(use: dataUse).index)
+        return (dataIndex, memory)
     }
     mutating func visitDataDrop(wat: inout Wat) throws(WatParserError) -> UInt32 {
         return try dataIndex(wat: &wat)

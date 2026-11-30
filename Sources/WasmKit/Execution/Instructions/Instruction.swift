@@ -27,11 +27,16 @@ enum Instruction {
     /// 
     /// This instruction can skip switching the current instance.
     case internalCall(Instruction.CallOperand)
+    /// Call a function in the same instance that `internalCall` cannot enter
+    /// 
+    /// Never emitted by the translator. `compilingCall` rewrites itself to this
+    /// instead of `internalCall` when the callee's frame image is too large for
+    /// `internalCall`'s fixed-size copy, and `internalCall` dispatches to this when
+    /// the new frame would exhaust the stack. It receives the `pc` of the operand
+    /// `internalCall` was given, so it reads the same operand.
+    case internalCallSlow(Instruction.CallOperand)
     /// WebAssembly Core Instruction `call_indirect`
     case callIndirect(Instruction.CallIndirectOperand)
-    /// Resize the frame header by increasing param/result slots and copying `sizeToCopy`
-    /// slots placed after the header
-    case resizeFrameHeader(Instruction.ResizeFrameHeaderOperand)
     /// WebAssembly Core Instruction `return_call`
     case returnCall(Instruction.ReturnCallOperand)
     /// WebAssembly Core Instruction `return_call_indirect`
@@ -2379,11 +2384,24 @@ enum Instruction {
     /// runs. Exhaustion dispatches to `outOfFuelTrap` rather than throwing, so that a
     /// loop's per-iteration charge stays a straight-line handler.
     case consumeFuel(Instruction.ConsumeFuelOperand)
-    /// Raise `Trap(.outOfFuel)`. Dispatched to by `consumeFuel`; never emitted.
+    /// Suspend a resumable call at the failed `consumeFuel`, or raise `Trap(.outOfFuel)`.
+    /// Dispatched to by `consumeFuel`; never emitted.
     /// 
-    /// Control-shaped so that it receives the program counter, which it records for a
-    /// future resumable-call API before throwing.
+    /// Control-shaped so that it receives the program counter, from which it finds the
+    /// `consumeFuel` to retry when the call resumes.
     case outOfFuelTrap(NoOperand)
+    /// Check the engine's epoch against the store's deadline
+    /// 
+    /// Emitted at function entry and at loop headers, and only when the engine is
+    /// configured with epoch interruption. Reaching the deadline dispatches to
+    /// `epochDeadlineTrap`.
+    case checkEpoch(NoOperand)
+    /// Suspend a resumable call at the `checkEpoch` that reached the deadline, or raise
+    /// `Trap(.epochDeadlineReached)`. Dispatched to by `checkEpoch`; never emitted.
+    /// 
+    /// Control-shaped so that it receives the program counter, from which it finds the
+    /// `checkEpoch` to run again when the call resumes.
+    case epochDeadlineTrap(NoOperand)
     /// WebAssembly Core Instruction `call_ref`
     case callRef(Instruction.CallRefOperand)
     /// WebAssembly Core Instruction `return_call_ref`
@@ -2394,6 +2412,56 @@ enum Instruction {
     case brIfNull(Instruction.BrIfOperand)
     /// Conditional pc-relative branch if the condition is not a null reference
     case brIfNotNull(Instruction.BrIfOperand)
+    /// Point the current memory registers at the given memory of the current instance.
+    /// 
+    /// Emitted around an instruction that accesses a memory other than 0 (multi-memory);
+    /// memory instructions otherwise always access memory 0.
+    case selectMemory(Instruction.SelectMemoryOperand)
+    /// `selectMemory` around an access to a shared memory, which also moves the trap guard.
+    /// 
+    /// A shared memory's bounds check relies on faults in its guard pages. Kept apart
+    /// from `selectMemory` so that the common handler makes no call and stays a leaf.
+    case selectSharedMemory(Instruction.SelectSharedMemoryOperand)
+    /// WebAssembly Core Instruction `i64.add128`
+    case i64Add128(Instruction.Binary128Operand)
+    /// WebAssembly Core Instruction `i64.sub128`
+    case i64Sub128(Instruction.Binary128Operand)
+    /// WebAssembly Core Instruction `i64.mul_wide_s`
+    case i64MulWideS(Instruction.MulWideOperand)
+    /// WebAssembly Core Instruction `i64.mul_wide_u`
+    case i64MulWideU(Instruction.MulWideOperand)
+    /// result = x ^ (x >> shift)
+    case i64XorShiftImm(Instruction.I64XorShiftImmOperand)
+    /// result = (x ^ (x >> shift)) * multiplier, wrapping
+    case i64XorShiftMulImm(Instruction.I64XorShiftMulImmOperand)
+    /// Add an immediate and store the result in a register and a global
+    case i32AddImmGlobalSet(Instruction.I32AddImmGlobalSetOperand)
+    /// Read a global, add a register, and write both destinations
+    case i32GlobalAddSet(Instruction.I32GlobalAddSetOperand)
+    /// Read a global, subtract a register, and write both destinations
+    case i32GlobalSubSet(Instruction.I32GlobalAddSetOperand)
+    /// Add a wrapping address immediate and load i32
+    case i32AddImmLoad(Instruction.I32AddImmLoadOperand)
+    /// Load i32 with a 32-bit address and static offset
+    case i32LoadMemory32(Instruction.AccMemoryPointerResultOperand)
+    /// Copy a result slot and return
+    case returnCopy(Instruction.CopyStackOperand)
+    /// Copy two independent result slots and return
+    case returnCopy2(Instruction.CopyStack2Operand)
+    /// Copy argument slots and call an internal function
+    case compilingCopyCall(Instruction.CopyCallOperand)
+    /// Copy argument slots and call an internal function
+    case internalCopyCall(Instruction.CopyCallOperand)
+    /// Copy argument slots and call an internal function
+    case compilingCopy2Call(Instruction.Copy2CallOperand)
+    /// Copy argument slots and call an internal function
+    case internalCopy2Call(Instruction.Copy2CallOperand)
+    /// Compute xor-shift, copy its result, and return
+    case i64XorShiftReturn(Instruction.I64XorShiftReturnOperand)
+    /// Two dependent wrapping xor-shift-multiply operations, retaining both results
+    case i64XorShiftMulPair(Instruction.I64XorShiftMulPairOperand)
+    /// Wrapping immediate add retaining its result followed by a conditional branch
+    case i32AddImmBrIf(Instruction.I32AddImmBrIfOperand)
 }
 
 extension Instruction {
@@ -2448,15 +2516,16 @@ extension Instruction {
 
     struct CallOperand: InstructionImmediate {
         var rawCallee: UInt64
-        var spAddend: VReg
+        var arguments: VReg
+        var spAddend: LVReg
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (rawCallee) = pc.read((UInt64).self)
-            let (spAddend, _, _, _, _, _, _) = pc.read((VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(rawCallee: rawCallee, spAddend: spAddend)
+            let (arguments, spAddend) = pc.read((VReg, LVReg).self)
+            return Self(rawCallee: rawCallee, arguments: arguments, spAddend: spAddend)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { $0.rawCallee }
-            emitSlot { unsafeBitCast(($0.spAddend, 0, 0, 0, 0, 0, 0) as (VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.arguments, $0.spAddend) as (VReg, LVReg), to: CodeSlot.self) }
         }
     }
 
@@ -2464,38 +2533,30 @@ extension Instruction {
         var tableIndex: UInt32
         var rawType: UInt32
         var index: VReg
-        var spAddend: VReg
+        var arguments: VReg
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (tableIndex, rawType) = pc.read((UInt32, UInt32).self)
-            let (index, spAddend, _, _, _, _) = pc.read((VReg, VReg, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(tableIndex: tableIndex, rawType: rawType, index: index, spAddend: spAddend)
+            let (index, arguments, _, _, _, _) = pc.read((VReg, VReg, UInt8, UInt8, UInt8, UInt8).self)
+            return Self(tableIndex: tableIndex, rawType: rawType, index: index, arguments: arguments)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { unsafeBitCast(($0.tableIndex, $0.rawType) as (UInt32, UInt32), to: CodeSlot.self) }
-            emitSlot { unsafeBitCast(($0.index, $0.spAddend, 0, 0, 0, 0) as (VReg, VReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
-        }
-    }
-
-    struct ResizeFrameHeaderOperand: InstructionImmediate {
-        var delta: VReg
-        var sizeToCopy: UInt16
-        @inline(__always) static func load(from pc: inout Pc) -> Self {
-            let (delta, sizeToCopy, _, _, _, _) = pc.read((VReg, UInt16, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(delta: delta, sizeToCopy: sizeToCopy)
-        }
-        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
-            emitSlot { unsafeBitCast(($0.delta, $0.sizeToCopy, 0, 0, 0, 0) as (VReg, UInt16, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.index, $0.arguments, 0, 0, 0, 0) as (VReg, VReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
         }
     }
 
     struct ReturnCallOperand: InstructionImmediate {
         var rawCallee: UInt64
+        var arguments: VReg
+        var frameBase: LVReg
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (rawCallee) = pc.read((UInt64).self)
-            return Self(rawCallee: rawCallee)
+            let (arguments, frameBase) = pc.read((VReg, LVReg).self)
+            return Self(rawCallee: rawCallee, arguments: arguments, frameBase: frameBase)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { $0.rawCallee }
+            emitSlot { unsafeBitCast(($0.arguments, $0.frameBase) as (VReg, LVReg), to: CodeSlot.self) }
         }
     }
 
@@ -2503,14 +2564,16 @@ extension Instruction {
         var tableIndex: UInt32
         var rawType: UInt32
         var index: VReg
+        var arguments: VReg
+        var frameBase: LVReg
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (tableIndex, rawType) = pc.read((UInt32, UInt32).self)
-            let (index, _, _, _, _, _, _) = pc.read((VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(tableIndex: tableIndex, rawType: rawType, index: index)
+            let (index, arguments, frameBase) = pc.read((VReg, VReg, LVReg).self)
+            return Self(tableIndex: tableIndex, rawType: rawType, index: index, arguments: arguments, frameBase: frameBase)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { unsafeBitCast(($0.tableIndex, $0.rawType) as (UInt32, UInt32), to: CodeSlot.self) }
-            emitSlot { unsafeBitCast(($0.index, 0, 0, 0, 0, 0, 0) as (VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.index, $0.arguments, $0.frameBase) as (VReg, VReg, LVReg), to: CodeSlot.self) }
         }
     }
 
@@ -2608,14 +2671,15 @@ extension Instruction {
         var destOffset: VReg
         var sourceOffset: VReg
         var size: VReg
+        var memory: UInt32
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (segmentIndex, destOffset, sourceOffset) = pc.read((UInt32, VReg, VReg).self)
-            let (size, _, _, _, _, _, _) = pc.read((VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(segmentIndex: segmentIndex, destOffset: destOffset, sourceOffset: sourceOffset, size: size)
+            let (size, memory) = pc.read((VReg, UInt32).self)
+            return Self(segmentIndex: segmentIndex, destOffset: destOffset, sourceOffset: sourceOffset, size: size, memory: memory)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { unsafeBitCast(($0.segmentIndex, $0.destOffset, $0.sourceOffset) as (UInt32, VReg, VReg), to: CodeSlot.self) }
-            emitSlot { unsafeBitCast(($0.size, 0, 0, 0, 0, 0, 0) as (VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.size, $0.memory) as (VReg, UInt32), to: CodeSlot.self) }
         }
     }
 
@@ -2640,12 +2704,16 @@ extension Instruction {
         var destOffset: VReg
         var sourceOffset: VReg
         var size: LVReg
+        var destMemory: UInt32
+        var sourceMemory: UInt32
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (destOffset, sourceOffset, size) = pc.read((VReg, VReg, LVReg).self)
-            return Self(destOffset: destOffset, sourceOffset: sourceOffset, size: size)
+            let (destMemory, sourceMemory) = pc.read((UInt32, UInt32).self)
+            return Self(destOffset: destOffset, sourceOffset: sourceOffset, size: size, destMemory: destMemory, sourceMemory: sourceMemory)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { unsafeBitCast(($0.destOffset, $0.sourceOffset, $0.size) as (VReg, VReg, LVReg), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.destMemory, $0.sourceMemory) as (UInt32, UInt32), to: CodeSlot.self) }
         }
     }
 
@@ -2653,12 +2721,15 @@ extension Instruction {
         var destOffset: VReg
         var value: VReg
         var size: LVReg
+        var memory: UInt32
         @inline(__always) static func load(from pc: inout Pc) -> Self {
             let (destOffset, value, size) = pc.read((VReg, VReg, LVReg).self)
-            return Self(destOffset: destOffset, value: value, size: size)
+            let (memory, _, _, _, _) = pc.read((UInt32, UInt8, UInt8, UInt8, UInt8).self)
+            return Self(destOffset: destOffset, value: value, size: size, memory: memory)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { unsafeBitCast(($0.destOffset, $0.value, $0.size) as (VReg, VReg, LVReg), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.memory, 0, 0, 0, 0) as (UInt32, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
         }
     }
 
@@ -3591,24 +3662,26 @@ extension Instruction {
 
     struct CallRefOperand: InstructionImmediate {
         var callee: VReg
-        var spAddend: VReg
+        var arguments: VReg
         @inline(__always) static func load(from pc: inout Pc) -> Self {
-            let (callee, spAddend, _, _, _, _) = pc.read((VReg, VReg, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(callee: callee, spAddend: spAddend)
+            let (callee, arguments, _, _, _, _) = pc.read((VReg, VReg, UInt8, UInt8, UInt8, UInt8).self)
+            return Self(callee: callee, arguments: arguments)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
-            emitSlot { unsafeBitCast(($0.callee, $0.spAddend, 0, 0, 0, 0) as (VReg, VReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.callee, $0.arguments, 0, 0, 0, 0) as (VReg, VReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
         }
     }
 
     struct ReturnCallRefOperand: InstructionImmediate {
         var callee: VReg
+        var arguments: VReg
+        var frameBase: LVReg
         @inline(__always) static func load(from pc: inout Pc) -> Self {
-            let (callee, _, _, _, _, _, _) = pc.read((VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8).self)
-            return Self(callee: callee)
+            let (callee, arguments, frameBase) = pc.read((VReg, VReg, LVReg).self)
+            return Self(callee: callee, arguments: arguments, frameBase: frameBase)
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
-            emitSlot { unsafeBitCast(($0.callee, 0, 0, 0, 0, 0, 0) as (VReg, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.callee, $0.arguments, $0.frameBase) as (VReg, VReg, LVReg), to: CodeSlot.self) }
         }
     }
 
@@ -3621,6 +3694,306 @@ extension Instruction {
         }
         @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
             emitSlot { unsafeBitCast(($0.value, $0.result) as (LVReg, LVReg), to: CodeSlot.self) }
+        }
+    }
+
+    struct SelectMemoryOperand: InstructionImmediate {
+        var memory: UInt32
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let memory = UInt32(truncatingIfNeeded: word0)
+                return Self(memory: memory)
+            #else
+                let (memory, _, _, _, _) = pc.read((UInt32, UInt8, UInt8, UInt8, UInt8).self)
+                return Self(memory: memory)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.memory, 0, 0, 0, 0) as (UInt32, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+        }
+    }
+
+    struct SelectSharedMemoryOperand: InstructionImmediate {
+        var memory: UInt32
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let memory = UInt32(truncatingIfNeeded: word0)
+                return Self(memory: memory)
+            #else
+                let (memory, _, _, _, _) = pc.read((UInt32, UInt8, UInt8, UInt8, UInt8).self)
+                return Self(memory: memory)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.memory, 0, 0, 0, 0) as (UInt32, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+        }
+    }
+
+    struct Binary128Operand: InstructionImmediate {
+        var lhsLow: VReg
+        var lhsHigh: VReg
+        var rhsLow: VReg
+        var rhsHigh: VReg
+        var low: VReg
+        var high: VReg
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let lhsLow = VReg(byteOffset: Int16(truncatingIfNeeded: word0))
+                let lhsHigh = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 16))
+                let rhsLow = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 32))
+                let rhsHigh = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 48))
+                let word1 = pc.read(UInt64.self)
+                let low = VReg(byteOffset: Int16(truncatingIfNeeded: word1))
+                let high = VReg(byteOffset: Int16(truncatingIfNeeded: word1 >> 16))
+                return Self(lhsLow: lhsLow, lhsHigh: lhsHigh, rhsLow: rhsLow, rhsHigh: rhsHigh, low: low, high: high)
+            #else
+                let (lhsLow, lhsHigh, rhsLow, rhsHigh) = pc.read((VReg, VReg, VReg, VReg).self)
+                let (low, high, _, _, _, _) = pc.read((VReg, VReg, UInt8, UInt8, UInt8, UInt8).self)
+                return Self(lhsLow: lhsLow, lhsHigh: lhsHigh, rhsLow: rhsLow, rhsHigh: rhsHigh, low: low, high: high)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.lhsLow, $0.lhsHigh, $0.rhsLow, $0.rhsHigh) as (VReg, VReg, VReg, VReg), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.low, $0.high, 0, 0, 0, 0) as (VReg, VReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+        }
+    }
+
+    struct MulWideOperand: InstructionImmediate {
+        var lhs: VReg
+        var rhs: VReg
+        var low: VReg
+        var high: VReg
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let lhs = VReg(byteOffset: Int16(truncatingIfNeeded: word0))
+                let rhs = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 16))
+                let low = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 32))
+                let high = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 48))
+                return Self(lhs: lhs, rhs: rhs, low: low, high: high)
+            #else
+                let (lhs, rhs, low, high) = pc.read((VReg, VReg, VReg, VReg).self)
+                return Self(lhs: lhs, rhs: rhs, low: low, high: high)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.lhs, $0.rhs, $0.low, $0.high) as (VReg, VReg, VReg, VReg), to: CodeSlot.self) }
+        }
+    }
+
+    struct I64XorShiftImmOperand: InstructionImmediate {
+        var result: VReg
+        var input: VReg
+        var shift: UInt32
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let result = VReg(byteOffset: Int16(truncatingIfNeeded: word0))
+                let input = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 16))
+                let shift = UInt32(truncatingIfNeeded: word0 >> 32)
+                return Self(result: result, input: input, shift: shift)
+            #else
+                let (result, input, shift) = pc.read((VReg, VReg, UInt32).self)
+                return Self(result: result, input: input, shift: shift)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.result, $0.input, $0.shift) as (VReg, VReg, UInt32), to: CodeSlot.self) }
+        }
+    }
+
+    struct I64XorShiftMulImmOperand: InstructionImmediate {
+        var result: VReg
+        var input: VReg
+        var multiplier: VReg
+        var shift: UInt16
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let result = VReg(byteOffset: Int16(truncatingIfNeeded: word0))
+                let input = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 16))
+                let multiplier = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 32))
+                let shift = UInt16(truncatingIfNeeded: word0 >> 48)
+                return Self(result: result, input: input, multiplier: multiplier, shift: shift)
+            #else
+                let (result, input, multiplier, shift) = pc.read((VReg, VReg, VReg, UInt16).self)
+                return Self(result: result, input: input, multiplier: multiplier, shift: shift)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.result, $0.input, $0.multiplier, $0.shift) as (VReg, VReg, VReg, UInt16), to: CodeSlot.self) }
+        }
+    }
+
+    struct I32AddImmGlobalSetOperand: InstructionImmediate {
+        var rawGlobal: UInt64
+        var result: VReg
+        var lhs: VReg
+        var imm: Int32
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let rawGlobal = pc.read(UInt64.self)
+                let word1 = pc.read(UInt64.self)
+                let result = VReg(byteOffset: Int16(truncatingIfNeeded: word1))
+                let lhs = VReg(byteOffset: Int16(truncatingIfNeeded: word1 >> 16))
+                let imm = Int32(truncatingIfNeeded: word1 >> 32)
+                return Self(rawGlobal: rawGlobal, result: result, lhs: lhs, imm: imm)
+            #else
+                let (rawGlobal) = pc.read((UInt64).self)
+                let (result, lhs, imm) = pc.read((VReg, VReg, Int32).self)
+                return Self(rawGlobal: rawGlobal, result: result, lhs: lhs, imm: imm)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { $0.rawGlobal }
+            emitSlot { unsafeBitCast(($0.result, $0.lhs, $0.imm) as (VReg, VReg, Int32), to: CodeSlot.self) }
+        }
+    }
+
+    struct I32GlobalAddSetOperand: InstructionImmediate {
+        var rawGlobal: UInt64
+        var result: VReg
+        var rhs: VReg
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let rawGlobal = pc.read(UInt64.self)
+                let word1 = pc.read(UInt64.self)
+                let result = VReg(byteOffset: Int16(truncatingIfNeeded: word1))
+                let rhs = VReg(byteOffset: Int16(truncatingIfNeeded: word1 >> 16))
+                return Self(rawGlobal: rawGlobal, result: result, rhs: rhs)
+            #else
+                let (rawGlobal) = pc.read((UInt64).self)
+                let (result, rhs, _, _, _, _) = pc.read((VReg, VReg, UInt8, UInt8, UInt8, UInt8).self)
+                return Self(rawGlobal: rawGlobal, result: result, rhs: rhs)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { $0.rawGlobal }
+            emitSlot { unsafeBitCast(($0.result, $0.rhs, 0, 0, 0, 0) as (VReg, VReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+        }
+    }
+
+    struct I32AddImmLoadOperand: InstructionImmediate {
+        var lhs: VReg
+        var pointer: VReg
+        var result: VReg
+        var imm: Int32
+        var offset: UInt32
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            let (lhs, pointer, result, _, _) = pc.read((VReg, VReg, VReg, UInt8, UInt8).self)
+            let (imm, offset) = pc.read((Int32, UInt32).self)
+            return Self(lhs: lhs, pointer: pointer, result: result, imm: imm, offset: offset)
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.lhs, $0.pointer, $0.result, 0, 0) as (VReg, VReg, VReg, UInt8, UInt8), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.imm, $0.offset) as (Int32, UInt32), to: CodeSlot.self) }
+        }
+    }
+
+    struct CopyCallOperand: InstructionImmediate {
+        var source: LVReg
+        var dest: LVReg
+        var rawCallee: UInt64
+        var arguments: VReg
+        var spAddend: LVReg
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            let (source, dest) = pc.read((LVReg, LVReg).self)
+            let (rawCallee) = pc.read((UInt64).self)
+            let (arguments, spAddend) = pc.read((VReg, LVReg).self)
+            return Self(source: source, dest: dest, rawCallee: rawCallee, arguments: arguments, spAddend: spAddend)
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.source, $0.dest) as (LVReg, LVReg), to: CodeSlot.self) }
+            emitSlot { $0.rawCallee }
+            emitSlot { unsafeBitCast(($0.arguments, $0.spAddend) as (VReg, LVReg), to: CodeSlot.self) }
+        }
+    }
+
+    struct Copy2CallOperand: InstructionImmediate {
+        var source0: VReg
+        var dest0: VReg
+        var source1: VReg
+        var dest1: VReg
+        var rawCallee: UInt64
+        var arguments: VReg
+        var spAddend: LVReg
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            let (source0, dest0, source1, dest1) = pc.read((VReg, VReg, VReg, VReg).self)
+            let (rawCallee) = pc.read((UInt64).self)
+            let (arguments, spAddend) = pc.read((VReg, LVReg).self)
+            return Self(source0: source0, dest0: dest0, source1: source1, dest1: dest1, rawCallee: rawCallee, arguments: arguments, spAddend: spAddend)
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.source0, $0.dest0, $0.source1, $0.dest1) as (VReg, VReg, VReg, VReg), to: CodeSlot.self) }
+            emitSlot { $0.rawCallee }
+            emitSlot { unsafeBitCast(($0.arguments, $0.spAddend) as (VReg, LVReg), to: CodeSlot.self) }
+        }
+    }
+
+    struct I64XorShiftReturnOperand: InstructionImmediate {
+        var result: VReg
+        var input: VReg
+        var shift: UInt32
+        var dest: LVReg
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            let (result, input, shift) = pc.read((VReg, VReg, UInt32).self)
+            let (dest, _, _, _, _) = pc.read((LVReg, UInt8, UInt8, UInt8, UInt8).self)
+            return Self(result: result, input: input, shift: shift, dest: dest)
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.result, $0.input, $0.shift) as (VReg, VReg, UInt32), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.dest, 0, 0, 0, 0) as (LVReg, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
+        }
+    }
+
+    struct I64XorShiftMulPairOperand: InstructionImmediate {
+        var result: VReg
+        var intermediate: VReg
+        var input: VReg
+        var multiplier0: VReg
+        var multiplier1: VReg
+        var shift0: UInt16
+        var shift1: UInt16
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            #if _endian(little)
+                let word0 = pc.read(UInt64.self)
+                let result = VReg(byteOffset: Int16(truncatingIfNeeded: word0))
+                let intermediate = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 16))
+                let input = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 32))
+                let multiplier0 = VReg(byteOffset: Int16(truncatingIfNeeded: word0 >> 48))
+                let word1 = pc.read(UInt64.self)
+                let multiplier1 = VReg(byteOffset: Int16(truncatingIfNeeded: word1))
+                let shift0 = UInt16(truncatingIfNeeded: word1 >> 16)
+                let shift1 = UInt16(truncatingIfNeeded: word1 >> 32)
+                return Self(result: result, intermediate: intermediate, input: input, multiplier0: multiplier0, multiplier1: multiplier1, shift0: shift0, shift1: shift1)
+            #else
+                let (result, intermediate, input, multiplier0) = pc.read((VReg, VReg, VReg, VReg).self)
+                let (multiplier1, shift0, shift1, _, _) = pc.read((VReg, UInt16, UInt16, UInt8, UInt8).self)
+                return Self(result: result, intermediate: intermediate, input: input, multiplier0: multiplier0, multiplier1: multiplier1, shift0: shift0, shift1: shift1)
+            #endif
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.result, $0.intermediate, $0.input, $0.multiplier0) as (VReg, VReg, VReg, VReg), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.multiplier1, $0.shift0, $0.shift1, 0, 0) as (VReg, UInt16, UInt16, UInt8, UInt8), to: CodeSlot.self) }
+        }
+    }
+
+    struct I32AddImmBrIfOperand: InstructionImmediate {
+        var result: VReg
+        var lhs: VReg
+        var imm: Int32
+        var offset: Int32
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            let (result, lhs, imm) = pc.read((VReg, VReg, Int32).self)
+            let (offset, _, _, _, _) = pc.read((Int32, UInt8, UInt8, UInt8, UInt8).self)
+            return Self(result: result, lhs: lhs, imm: imm, offset: offset)
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { unsafeBitCast(($0.result, $0.lhs, $0.imm) as (VReg, VReg, Int32), to: CodeSlot.self) }
+            emitSlot { unsafeBitCast(($0.offset, 0, 0, 0, 0) as (Int32, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
         }
     }
 }
@@ -3636,8 +4009,8 @@ extension Instruction {
         case .call(let immediate): return immediate
         case .compilingCall(let immediate): return immediate
         case .internalCall(let immediate): return immediate
+        case .internalCallSlow(let immediate): return immediate
         case .callIndirect(let immediate): return immediate
-        case .resizeFrameHeader(let immediate): return immediate
         case .returnCall(let immediate): return immediate
         case .returnCallIndirect(let immediate): return immediate
         case .br(let immediate): return immediate
@@ -4352,6 +4725,28 @@ extension Instruction {
         case .refAsNonNull(let immediate): return immediate
         case .brIfNull(let immediate): return immediate
         case .brIfNotNull(let immediate): return immediate
+        case .selectMemory(let immediate): return immediate
+        case .selectSharedMemory(let immediate): return immediate
+        case .i64Add128(let immediate): return immediate
+        case .i64Sub128(let immediate): return immediate
+        case .i64MulWideS(let immediate): return immediate
+        case .i64MulWideU(let immediate): return immediate
+        case .i64XorShiftImm(let immediate): return immediate
+        case .i64XorShiftMulImm(let immediate): return immediate
+        case .i32AddImmGlobalSet(let immediate): return immediate
+        case .i32GlobalAddSet(let immediate): return immediate
+        case .i32GlobalSubSet(let immediate): return immediate
+        case .i32AddImmLoad(let immediate): return immediate
+        case .i32LoadMemory32(let immediate): return immediate
+        case .returnCopy(let immediate): return immediate
+        case .returnCopy2(let immediate): return immediate
+        case .compilingCopyCall(let immediate): return immediate
+        case .internalCopyCall(let immediate): return immediate
+        case .compilingCopy2Call(let immediate): return immediate
+        case .internalCopy2Call(let immediate): return immediate
+        case .i64XorShiftReturn(let immediate): return immediate
+        case .i64XorShiftMulPair(let immediate): return immediate
+        case .i32AddImmBrIf(let immediate): return immediate
         default: return nil
         }
     }
@@ -4369,8 +4764,8 @@ extension Instruction {
         case .call(let immediate): immediate.emit(to: emit)
         case .compilingCall(let immediate): immediate.emit(to: emit)
         case .internalCall(let immediate): immediate.emit(to: emit)
+        case .internalCallSlow(let immediate): immediate.emit(to: emit)
         case .callIndirect(let immediate): immediate.emit(to: emit)
-        case .resizeFrameHeader(let immediate): immediate.emit(to: emit)
         case .returnCall(let immediate): immediate.emit(to: emit)
         case .returnCallIndirect(let immediate): immediate.emit(to: emit)
         case .br(let immediate): immediate.emit(to: emit)
@@ -5085,6 +5480,28 @@ extension Instruction {
         case .refAsNonNull(let immediate): immediate.emit(to: emit)
         case .brIfNull(let immediate): immediate.emit(to: emit)
         case .brIfNotNull(let immediate): immediate.emit(to: emit)
+        case .selectMemory(let immediate): immediate.emit(to: emit)
+        case .selectSharedMemory(let immediate): immediate.emit(to: emit)
+        case .i64Add128(let immediate): immediate.emit(to: emit)
+        case .i64Sub128(let immediate): immediate.emit(to: emit)
+        case .i64MulWideS(let immediate): immediate.emit(to: emit)
+        case .i64MulWideU(let immediate): immediate.emit(to: emit)
+        case .i64XorShiftImm(let immediate): immediate.emit(to: emit)
+        case .i64XorShiftMulImm(let immediate): immediate.emit(to: emit)
+        case .i32AddImmGlobalSet(let immediate): immediate.emit(to: emit)
+        case .i32GlobalAddSet(let immediate): immediate.emit(to: emit)
+        case .i32GlobalSubSet(let immediate): immediate.emit(to: emit)
+        case .i32AddImmLoad(let immediate): immediate.emit(to: emit)
+        case .i32LoadMemory32(let immediate): immediate.emit(to: emit)
+        case .returnCopy(let immediate): immediate.emit(to: emit)
+        case .returnCopy2(let immediate): immediate.emit(to: emit)
+        case .compilingCopyCall(let immediate): immediate.emit(to: emit)
+        case .internalCopyCall(let immediate): immediate.emit(to: emit)
+        case .compilingCopy2Call(let immediate): immediate.emit(to: emit)
+        case .internalCopy2Call(let immediate): immediate.emit(to: emit)
+        case .i64XorShiftReturn(let immediate): immediate.emit(to: emit)
+        case .i64XorShiftMulPair(let immediate): immediate.emit(to: emit)
+        case .i32AddImmBrIf(let immediate): immediate.emit(to: emit)
         default: return
         }
     }
@@ -5103,8 +5520,8 @@ extension Instruction {
         case .call: return 5
         case .compilingCall: return 6
         case .internalCall: return 7
-        case .callIndirect: return 8
-        case .resizeFrameHeader: return 9
+        case .internalCallSlow: return 8
+        case .callIndirect: return 9
         case .returnCall: return 10
         case .returnCallIndirect: return 11
         case .unreachable: return 12
@@ -5824,24 +6241,62 @@ extension Instruction {
         case .i64Load32UWithCopy: return 726
         case .consumeFuel: return 727
         case .outOfFuelTrap: return 728
-        case .callRef: return 729
-        case .returnCallRef: return 730
-        case .refAsNonNull: return 731
-        case .brIfNull: return 732
-        default: return 733  // .brIfNotNull
+        case .checkEpoch: return 729
+        case .epochDeadlineTrap: return 730
+        case .callRef: return 731
+        case .returnCallRef: return 732
+        case .refAsNonNull: return 733
+        case .brIfNull: return 734
+        case .brIfNotNull: return 735
+        case .selectMemory: return 736
+        case .selectSharedMemory: return 737
+        case .i64Add128: return 738
+        case .i64Sub128: return 739
+        case .i64MulWideS: return 740
+        case .i64MulWideU: return 741
+        case .i64XorShiftImm: return 742
+        case .i64XorShiftMulImm: return 743
+        case .i32AddImmGlobalSet: return 744
+        case .i32GlobalAddSet: return 745
+        case .i32GlobalSubSet: return 746
+        case .i32AddImmLoad: return 747
+        case .i32LoadMemory32: return 748
+        case .returnCopy: return 749
+        case .returnCopy2: return 750
+        case .compilingCopyCall: return 751
+        case .internalCopyCall: return 752
+        case .compilingCopy2Call: return 753
+        case .internalCopy2Call: return 754
+        case .i64XorShiftReturn: return 755
+        case .i64XorShiftMulPair: return 756
+        default: return 757  // .i32AddImmBrIf
+        }
+    }
+}
+extension Instruction {
+    /// The number of opcodes, trap pseudo-instructions included.
+    static let opcodeCount = 758
+
+    /// Whether only the direct-threaded dispatcher implements this instruction;
+    /// `Execution.doExecute` has no case for it.
+    var isDirectThreadedOnly: Bool {
+        switch opcodeID {
+        case 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 401, 402, 403, 404, 405, 406, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417, 418, 419, 420, 421, 422, 423, 424, 425, 426, 427, 428, 429, 430, 431, 432, 433, 434, 435, 436, 437, 438, 439, 440, 441, 442, 443, 444, 445, 446, 447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477, 478, 479, 480, 481, 482, 483, 484, 485, 486, 487, 488, 489, 490, 491, 492, 493, 494, 495, 496, 497, 498, 499, 500, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 527, 528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 540, 541, 542, 543, 544, 545, 546, 547, 548, 549, 550, 551, 552, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564, 565, 566, 567, 568, 569, 570, 571, 572, 573, 574, 575, 576, 577, 578, 579, 580, 581, 582, 583, 584, 585, 586, 587, 588, 589, 590, 591, 592, 593, 594, 595, 596, 597, 598, 599, 600, 601, 602, 603, 604, 605, 606, 607, 608, 609, 610, 611, 612, 613, 614, 615, 616, 617, 618, 619, 620, 621, 622, 623, 624, 625, 626, 627, 628, 629, 630, 631, 632, 633, 634, 635, 636, 637, 638, 639, 640, 641, 642, 643, 644, 645, 646, 647, 648, 649, 650, 651, 652, 653, 654, 655, 656, 657, 658, 659, 660, 661, 662, 663, 664, 665, 666, 667, 668, 669, 670, 671, 672, 673, 674, 675, 676, 677, 678, 679, 680, 681, 682, 683, 684, 685, 686, 687, 688, 689, 690, 691, 692, 693, 694, 695, 696, 697, 698, 699, 700, 701, 702, 703, 704, 705, 706, 707, 708, 709, 710, 711, 712, 757: return true
+        default: return false
         }
     }
 }
 extension Instruction {
     /// Load an instruction from the given program counter.
-    /// - Parameter pc: The program counter to read from.
+    /// - Parameters:
+    ///   - pc: The program counter to read from.
+    ///   - threadingModel: The threading model the instruction sequence was compiled with.
     /// - Returns: The instruction read from the program counter.
-    /// - Precondition: The instruction sequence must be compiled with token threading model.
     ///
     /// Compiled for size: one arm per opcode, used only for disassembly.
     @_optimize(size)
-    static func load(from pc: inout Pc) -> Instruction {
-        let opcode = pc.read(UInt64.self)
+    static func load(from pc: inout Pc, threadingModel: EngineConfiguration.ThreadingModel) -> Instruction {
+        let opcode = Instruction.opcode(ofHeadSlot: pc.read(CodeSlot.self), threadingModel: threadingModel)
         switch opcode {
         case 0: return .copyStack(Instruction.CopyStackOperand.load(from: &pc))
         case 1: return .globalGet(Instruction.GlobalAndVRegOperand.load(from: &pc))
@@ -5851,8 +6306,8 @@ extension Instruction {
         case 5: return .call(Instruction.CallOperand.load(from: &pc))
         case 6: return .compilingCall(Instruction.CallOperand.load(from: &pc))
         case 7: return .internalCall(Instruction.CallOperand.load(from: &pc))
-        case 8: return .callIndirect(Instruction.CallIndirectOperand.load(from: &pc))
-        case 9: return .resizeFrameHeader(Instruction.ResizeFrameHeaderOperand.load(from: &pc))
+        case 8: return .internalCallSlow(Instruction.CallOperand.load(from: &pc))
+        case 9: return .callIndirect(Instruction.CallIndirectOperand.load(from: &pc))
         case 10: return .returnCall(Instruction.ReturnCallOperand.load(from: &pc))
         case 11: return .returnCallIndirect(Instruction.ReturnCallIndirectOperand.load(from: &pc))
         case 12: return .unreachable(NoOperand())
@@ -6572,11 +7027,35 @@ extension Instruction {
         case 726: return .i64Load32UWithCopy(Instruction.LoadWithCopyOperand.load(from: &pc))
         case 727: return .consumeFuel(Instruction.ConsumeFuelOperand.load(from: &pc))
         case 728: return .outOfFuelTrap(NoOperand())
-        case 729: return .callRef(Instruction.CallRefOperand.load(from: &pc))
-        case 730: return .returnCallRef(Instruction.ReturnCallRefOperand.load(from: &pc))
-        case 731: return .refAsNonNull(Instruction.RefAsNonNullOperand.load(from: &pc))
-        case 732: return .brIfNull(Instruction.BrIfOperand.load(from: &pc))
-        case 733: return .brIfNotNull(Instruction.BrIfOperand.load(from: &pc))
+        case 729: return .checkEpoch(NoOperand())
+        case 730: return .epochDeadlineTrap(NoOperand())
+        case 731: return .callRef(Instruction.CallRefOperand.load(from: &pc))
+        case 732: return .returnCallRef(Instruction.ReturnCallRefOperand.load(from: &pc))
+        case 733: return .refAsNonNull(Instruction.RefAsNonNullOperand.load(from: &pc))
+        case 734: return .brIfNull(Instruction.BrIfOperand.load(from: &pc))
+        case 735: return .brIfNotNull(Instruction.BrIfOperand.load(from: &pc))
+        case 736: return .selectMemory(Instruction.SelectMemoryOperand.load(from: &pc))
+        case 737: return .selectSharedMemory(Instruction.SelectSharedMemoryOperand.load(from: &pc))
+        case 738: return .i64Add128(Instruction.Binary128Operand.load(from: &pc))
+        case 739: return .i64Sub128(Instruction.Binary128Operand.load(from: &pc))
+        case 740: return .i64MulWideS(Instruction.MulWideOperand.load(from: &pc))
+        case 741: return .i64MulWideU(Instruction.MulWideOperand.load(from: &pc))
+        case 742: return .i64XorShiftImm(Instruction.I64XorShiftImmOperand.load(from: &pc))
+        case 743: return .i64XorShiftMulImm(Instruction.I64XorShiftMulImmOperand.load(from: &pc))
+        case 744: return .i32AddImmGlobalSet(Instruction.I32AddImmGlobalSetOperand.load(from: &pc))
+        case 745: return .i32GlobalAddSet(Instruction.I32GlobalAddSetOperand.load(from: &pc))
+        case 746: return .i32GlobalSubSet(Instruction.I32GlobalAddSetOperand.load(from: &pc))
+        case 747: return .i32AddImmLoad(Instruction.I32AddImmLoadOperand.load(from: &pc))
+        case 748: return .i32LoadMemory32(Instruction.AccMemoryPointerResultOperand.load(from: &pc))
+        case 749: return .returnCopy(Instruction.CopyStackOperand.load(from: &pc))
+        case 750: return .returnCopy2(Instruction.CopyStack2Operand.load(from: &pc))
+        case 751: return .compilingCopyCall(Instruction.CopyCallOperand.load(from: &pc))
+        case 752: return .internalCopyCall(Instruction.CopyCallOperand.load(from: &pc))
+        case 753: return .compilingCopy2Call(Instruction.Copy2CallOperand.load(from: &pc))
+        case 754: return .internalCopy2Call(Instruction.Copy2CallOperand.load(from: &pc))
+        case 755: return .i64XorShiftReturn(Instruction.I64XorShiftReturnOperand.load(from: &pc))
+        case 756: return .i64XorShiftMulPair(Instruction.I64XorShiftMulPairOperand.load(from: &pc))
+        case 757: return .i32AddImmBrIf(Instruction.I32AddImmBrIfOperand.load(from: &pc))
         default: fatalError("Unknown instruction opcode: \(opcode)")
         }
     }
@@ -6599,8 +7078,8 @@ extension Instruction {
         case 5: return "call"
         case 6: return "compilingCall"
         case 7: return "internalCall"
-        case 8: return "callIndirect"
-        case 9: return "resizeFrameHeader"
+        case 8: return "internalCallSlow"
+        case 9: return "callIndirect"
         case 10: return "returnCall"
         case 11: return "returnCallIndirect"
         case 12: return "unreachable"
@@ -7320,739 +7799,37 @@ extension Instruction {
         case 726: return "i64Load32UWithCopy"
         case 727: return "consumeFuel"
         case 728: return "outOfFuelTrap"
-        case 729: return "callRef"
-        case 730: return "returnCallRef"
-        case 731: return "refAsNonNull"
-        case 732: return "brIfNull"
-        case 733: return "brIfNotNull"
+        case 729: return "checkEpoch"
+        case 730: return "epochDeadlineTrap"
+        case 731: return "callRef"
+        case 732: return "returnCallRef"
+        case 733: return "refAsNonNull"
+        case 734: return "brIfNull"
+        case 735: return "brIfNotNull"
+        case 736: return "selectMemory"
+        case 737: return "selectSharedMemory"
+        case 738: return "i64Add128"
+        case 739: return "i64Sub128"
+        case 740: return "i64MulWideS"
+        case 741: return "i64MulWideU"
+        case 742: return "i64XorShiftImm"
+        case 743: return "i64XorShiftMulImm"
+        case 744: return "i32AddImmGlobalSet"
+        case 745: return "i32GlobalAddSet"
+        case 746: return "i32GlobalSubSet"
+        case 747: return "i32AddImmLoad"
+        case 748: return "i32LoadMemory32"
+        case 749: return "returnCopy"
+        case 750: return "returnCopy2"
+        case 751: return "compilingCopyCall"
+        case 752: return "internalCopyCall"
+        case 753: return "compilingCopy2Call"
+        case 754: return "internalCopy2Call"
+        case 755: return "i64XorShiftReturn"
+        case 756: return "i64XorShiftMulPair"
+        case 757: return "i32AddImmBrIf"
         default: fatalError("Unknown instruction index: \(opcode)")
         }
     }
 }
 #endif // EngineStats
-
-#if WasmDebuggingSupport
-
-/// A protocol for predicting the next instruction(s) that will execute after a control-flow instruction.
-///
-/// Each `isControl` instruction in VMSpec gets a dedicated method in this protocol.
-/// Adding a new control instruction automatically adds a new protocol requirement,
-/// so any conforming type will fail to compile until it implements the new prediction.
-protocol NextInstructionPredictor: ~Copyable {
-    mutating func predictNext_call(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_compilingCall(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_internalCall(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_callIndirect(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_returnCall(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_returnCallIndirect(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_unreachable(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_br(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIf(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNot(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brTable(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext__return(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_endOfExecution(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_breakpoint(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_throwTag(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_throwRef(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_catchHandlers(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32Eq(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32Ne(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LtS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LtU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GtS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GtU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LeS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LeU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GeS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GeU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64Eq(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64Ne(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LtS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LtU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GtS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GtU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LeS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LeU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GeS(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GeU(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_returnCrossInstance(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF32Eq(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF32Ne(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF32Lt(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF32Le(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF32Lt(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF32Le(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64Eq(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64Ne(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64Lt(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64Le(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF64Lt(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF64Le(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32And(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotI32And(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64And(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotI64And(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32EqAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32NeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LtSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LtUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GtSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GtUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LeSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LeUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GeSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GeUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64EqAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64NeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LtSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LtUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GtSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GtUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LeSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LeUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GeSAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GeUAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64EqAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64NeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64LtAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64LeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64GtAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfF64GeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF64LtAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF64LeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF64GtAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotF64GeAcc(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32EqImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32NeImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LtSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LtUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GtSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GtUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LeSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32LeUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GeSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32GeUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64EqImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64NeImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LtSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LtUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GtSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GtUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LeSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64LeUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GeSImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64GeUImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI32AndImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotI32AndImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfI64AndImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotI64AndImm(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_outOfFuelTrap(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_callRef(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_returnCallRef(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNull(operandPc: Pc, sp: Sp) -> [Pc]
-    mutating func predictNext_brIfNotNull(operandPc: Pc, sp: Sp) -> [Pc]
-}
-
-extension Instruction {
-    /// Dispatches to the appropriate `NextInstructionPredictor` method based on the opcode ID.
-    /// - Returns: The predicted next Pc(s), or `nil` if the opcode is not a control instruction.
-    static func predictNextPcs(
-        opcodeID: OpcodeID, operandPc: Pc, sp: Sp,
-        predictor: inout some NextInstructionPredictor & ~Copyable
-    ) -> [Pc]? {
-        switch opcodeID {
-        case 5: return predictor.predictNext_call(operandPc: operandPc, sp: sp)
-        case 6: return predictor.predictNext_compilingCall(operandPc: operandPc, sp: sp)
-        case 7: return predictor.predictNext_internalCall(operandPc: operandPc, sp: sp)
-        case 8: return predictor.predictNext_callIndirect(operandPc: operandPc, sp: sp)
-        case 10: return predictor.predictNext_returnCall(operandPc: operandPc, sp: sp)
-        case 11: return predictor.predictNext_returnCallIndirect(operandPc: operandPc, sp: sp)
-        case 12: return predictor.predictNext_unreachable(operandPc: operandPc, sp: sp)
-        case 14: return predictor.predictNext_br(operandPc: operandPc, sp: sp)
-        case 15: return predictor.predictNext_brIf(operandPc: operandPc, sp: sp)
-        case 16: return predictor.predictNext_brIfNot(operandPc: operandPc, sp: sp)
-        case 17: return predictor.predictNext_brTable(operandPc: operandPc, sp: sp)
-        case 18: return predictor.predictNext__return(operandPc: operandPc, sp: sp)
-        case 19: return predictor.predictNext_endOfExecution(operandPc: operandPc, sp: sp)
-        case 204: return predictor.predictNext_breakpoint(operandPc: operandPc, sp: sp)
-        case 272: return predictor.predictNext_throwTag(operandPc: operandPc, sp: sp)
-        case 273: return predictor.predictNext_throwRef(operandPc: operandPc, sp: sp)
-        case 274: return predictor.predictNext_catchHandlers(operandPc: operandPc, sp: sp)
-        case 276: return predictor.predictNext_brIfI32Eq(operandPc: operandPc, sp: sp)
-        case 277: return predictor.predictNext_brIfI32Ne(operandPc: operandPc, sp: sp)
-        case 278: return predictor.predictNext_brIfI32LtS(operandPc: operandPc, sp: sp)
-        case 279: return predictor.predictNext_brIfI32LtU(operandPc: operandPc, sp: sp)
-        case 280: return predictor.predictNext_brIfI32GtS(operandPc: operandPc, sp: sp)
-        case 281: return predictor.predictNext_brIfI32GtU(operandPc: operandPc, sp: sp)
-        case 282: return predictor.predictNext_brIfI32LeS(operandPc: operandPc, sp: sp)
-        case 283: return predictor.predictNext_brIfI32LeU(operandPc: operandPc, sp: sp)
-        case 284: return predictor.predictNext_brIfI32GeS(operandPc: operandPc, sp: sp)
-        case 285: return predictor.predictNext_brIfI32GeU(operandPc: operandPc, sp: sp)
-        case 286: return predictor.predictNext_brIfI64Eq(operandPc: operandPc, sp: sp)
-        case 287: return predictor.predictNext_brIfI64Ne(operandPc: operandPc, sp: sp)
-        case 288: return predictor.predictNext_brIfI64LtS(operandPc: operandPc, sp: sp)
-        case 289: return predictor.predictNext_brIfI64LtU(operandPc: operandPc, sp: sp)
-        case 290: return predictor.predictNext_brIfI64GtS(operandPc: operandPc, sp: sp)
-        case 291: return predictor.predictNext_brIfI64GtU(operandPc: operandPc, sp: sp)
-        case 292: return predictor.predictNext_brIfI64LeS(operandPc: operandPc, sp: sp)
-        case 293: return predictor.predictNext_brIfI64LeU(operandPc: operandPc, sp: sp)
-        case 294: return predictor.predictNext_brIfI64GeS(operandPc: operandPc, sp: sp)
-        case 295: return predictor.predictNext_brIfI64GeU(operandPc: operandPc, sp: sp)
-        case 296: return predictor.predictNext_returnCrossInstance(operandPc: operandPc, sp: sp)
-        case 299: return predictor.predictNext_brIfF32Eq(operandPc: operandPc, sp: sp)
-        case 300: return predictor.predictNext_brIfF32Ne(operandPc: operandPc, sp: sp)
-        case 301: return predictor.predictNext_brIfF32Lt(operandPc: operandPc, sp: sp)
-        case 302: return predictor.predictNext_brIfF32Le(operandPc: operandPc, sp: sp)
-        case 303: return predictor.predictNext_brIfNotF32Lt(operandPc: operandPc, sp: sp)
-        case 304: return predictor.predictNext_brIfNotF32Le(operandPc: operandPc, sp: sp)
-        case 305: return predictor.predictNext_brIfF64Eq(operandPc: operandPc, sp: sp)
-        case 306: return predictor.predictNext_brIfF64Ne(operandPc: operandPc, sp: sp)
-        case 307: return predictor.predictNext_brIfF64Lt(operandPc: operandPc, sp: sp)
-        case 308: return predictor.predictNext_brIfF64Le(operandPc: operandPc, sp: sp)
-        case 309: return predictor.predictNext_brIfNotF64Lt(operandPc: operandPc, sp: sp)
-        case 310: return predictor.predictNext_brIfNotF64Le(operandPc: operandPc, sp: sp)
-        case 329: return predictor.predictNext_brIfI32And(operandPc: operandPc, sp: sp)
-        case 330: return predictor.predictNext_brIfNotI32And(operandPc: operandPc, sp: sp)
-        case 331: return predictor.predictNext_brIfI64And(operandPc: operandPc, sp: sp)
-        case 332: return predictor.predictNext_brIfNotI64And(operandPc: operandPc, sp: sp)
-        case 432: return predictor.predictNext_brIfI32EqAcc(operandPc: operandPc, sp: sp)
-        case 433: return predictor.predictNext_brIfI32NeAcc(operandPc: operandPc, sp: sp)
-        case 434: return predictor.predictNext_brIfI32LtSAcc(operandPc: operandPc, sp: sp)
-        case 435: return predictor.predictNext_brIfI32LtUAcc(operandPc: operandPc, sp: sp)
-        case 436: return predictor.predictNext_brIfI32GtSAcc(operandPc: operandPc, sp: sp)
-        case 437: return predictor.predictNext_brIfI32GtUAcc(operandPc: operandPc, sp: sp)
-        case 438: return predictor.predictNext_brIfI32LeSAcc(operandPc: operandPc, sp: sp)
-        case 439: return predictor.predictNext_brIfI32LeUAcc(operandPc: operandPc, sp: sp)
-        case 440: return predictor.predictNext_brIfI32GeSAcc(operandPc: operandPc, sp: sp)
-        case 441: return predictor.predictNext_brIfI32GeUAcc(operandPc: operandPc, sp: sp)
-        case 442: return predictor.predictNext_brIfI64EqAcc(operandPc: operandPc, sp: sp)
-        case 443: return predictor.predictNext_brIfI64NeAcc(operandPc: operandPc, sp: sp)
-        case 444: return predictor.predictNext_brIfI64LtSAcc(operandPc: operandPc, sp: sp)
-        case 445: return predictor.predictNext_brIfI64LtUAcc(operandPc: operandPc, sp: sp)
-        case 446: return predictor.predictNext_brIfI64GtSAcc(operandPc: operandPc, sp: sp)
-        case 447: return predictor.predictNext_brIfI64GtUAcc(operandPc: operandPc, sp: sp)
-        case 448: return predictor.predictNext_brIfI64LeSAcc(operandPc: operandPc, sp: sp)
-        case 449: return predictor.predictNext_brIfI64LeUAcc(operandPc: operandPc, sp: sp)
-        case 450: return predictor.predictNext_brIfI64GeSAcc(operandPc: operandPc, sp: sp)
-        case 451: return predictor.predictNext_brIfI64GeUAcc(operandPc: operandPc, sp: sp)
-        case 452: return predictor.predictNext_brIfAcc(operandPc: operandPc, sp: sp)
-        case 453: return predictor.predictNext_brIfNotAcc(operandPc: operandPc, sp: sp)
-        case 540: return predictor.predictNext_brIfF64EqAcc(operandPc: operandPc, sp: sp)
-        case 541: return predictor.predictNext_brIfF64NeAcc(operandPc: operandPc, sp: sp)
-        case 542: return predictor.predictNext_brIfF64LtAcc(operandPc: operandPc, sp: sp)
-        case 543: return predictor.predictNext_brIfF64LeAcc(operandPc: operandPc, sp: sp)
-        case 544: return predictor.predictNext_brIfF64GtAcc(operandPc: operandPc, sp: sp)
-        case 545: return predictor.predictNext_brIfF64GeAcc(operandPc: operandPc, sp: sp)
-        case 546: return predictor.predictNext_brIfNotF64LtAcc(operandPc: operandPc, sp: sp)
-        case 547: return predictor.predictNext_brIfNotF64LeAcc(operandPc: operandPc, sp: sp)
-        case 548: return predictor.predictNext_brIfNotF64GtAcc(operandPc: operandPc, sp: sp)
-        case 549: return predictor.predictNext_brIfNotF64GeAcc(operandPc: operandPc, sp: sp)
-        case 594: return predictor.predictNext_brIfI32EqImm(operandPc: operandPc, sp: sp)
-        case 595: return predictor.predictNext_brIfI32NeImm(operandPc: operandPc, sp: sp)
-        case 596: return predictor.predictNext_brIfI32LtSImm(operandPc: operandPc, sp: sp)
-        case 597: return predictor.predictNext_brIfI32LtUImm(operandPc: operandPc, sp: sp)
-        case 598: return predictor.predictNext_brIfI32GtSImm(operandPc: operandPc, sp: sp)
-        case 599: return predictor.predictNext_brIfI32GtUImm(operandPc: operandPc, sp: sp)
-        case 600: return predictor.predictNext_brIfI32LeSImm(operandPc: operandPc, sp: sp)
-        case 601: return predictor.predictNext_brIfI32LeUImm(operandPc: operandPc, sp: sp)
-        case 602: return predictor.predictNext_brIfI32GeSImm(operandPc: operandPc, sp: sp)
-        case 603: return predictor.predictNext_brIfI32GeUImm(operandPc: operandPc, sp: sp)
-        case 604: return predictor.predictNext_brIfI64EqImm(operandPc: operandPc, sp: sp)
-        case 605: return predictor.predictNext_brIfI64NeImm(operandPc: operandPc, sp: sp)
-        case 606: return predictor.predictNext_brIfI64LtSImm(operandPc: operandPc, sp: sp)
-        case 607: return predictor.predictNext_brIfI64LtUImm(operandPc: operandPc, sp: sp)
-        case 608: return predictor.predictNext_brIfI64GtSImm(operandPc: operandPc, sp: sp)
-        case 609: return predictor.predictNext_brIfI64GtUImm(operandPc: operandPc, sp: sp)
-        case 610: return predictor.predictNext_brIfI64LeSImm(operandPc: operandPc, sp: sp)
-        case 611: return predictor.predictNext_brIfI64LeUImm(operandPc: operandPc, sp: sp)
-        case 612: return predictor.predictNext_brIfI64GeSImm(operandPc: operandPc, sp: sp)
-        case 613: return predictor.predictNext_brIfI64GeUImm(operandPc: operandPc, sp: sp)
-        case 614: return predictor.predictNext_brIfI32AndImm(operandPc: operandPc, sp: sp)
-        case 615: return predictor.predictNext_brIfNotI32AndImm(operandPc: operandPc, sp: sp)
-        case 616: return predictor.predictNext_brIfI64AndImm(operandPc: operandPc, sp: sp)
-        case 617: return predictor.predictNext_brIfNotI64AndImm(operandPc: operandPc, sp: sp)
-        case 728: return predictor.predictNext_outOfFuelTrap(operandPc: operandPc, sp: sp)
-        case 729: return predictor.predictNext_callRef(operandPc: operandPc, sp: sp)
-        case 730: return predictor.predictNext_returnCallRef(operandPc: operandPc, sp: sp)
-        case 732: return predictor.predictNext_brIfNull(operandPc: operandPc, sp: sp)
-        case 733: return predictor.predictNext_brIfNotNull(operandPc: operandPc, sp: sp)
-        default: return nil
-        }
-    }
-
-    /// Builds a map from head code slot to opcode ID for all control-flow instructions.
-    ///
-    /// This is generated so that adding a new `isControl` instruction automatically
-    /// includes it in the map without manual updates.
-    static func buildControlHeadSlotMap(
-        threadingModel: EngineConfiguration.ThreadingModel
-    ) -> [CodeSlot: OpcodeID] {
-        var map = [CodeSlot: OpcodeID]()
-            do {
-                let inst = Instruction.call(.init(rawCallee: UInt64(0), spAddend: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.compilingCall(.init(rawCallee: UInt64(0), spAddend: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.internalCall(.init(rawCallee: UInt64(0), spAddend: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.callIndirect(.init(tableIndex: UInt32(0), rawType: UInt32(0), index: VReg.zero, spAddend: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.returnCall(.init(rawCallee: UInt64(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.returnCallIndirect(.init(tableIndex: UInt32(0), rawType: UInt32(0), index: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.unreachable(Instruction.NoOperand())
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.br(Instruction.BrOperand(0))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIf(.init(condition: LVReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNot(.init(condition: LVReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brTable(.init(index: VReg.zero, lastIndex: UInt16(0), rawBaseAddress: UInt64(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction._return(Instruction.NoOperand())
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.endOfExecution(Instruction.NoOperand())
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.breakpoint(Instruction.NoOperand())
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.throwTag(.init(tagIndex: UInt32(0), payloadBase: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.throwRef(.init(exnRef: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.catchHandlers(.init(rawBaseAddress: UInt64(0), count: UInt16(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32Eq(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32Ne(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LtS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LtU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GtS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GtU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LeS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LeU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GeS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GeU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64Eq(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64Ne(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LtS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LtU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GtS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GtU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LeS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LeU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GeS(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GeU(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.returnCrossInstance(Instruction.NoOperand())
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF32Eq(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF32Ne(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF32Lt(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF32Le(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF32Lt(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF32Le(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64Eq(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64Ne(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64Lt(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64Le(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF64Lt(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF64Le(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32And(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotI32And(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64And(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotI64And(.init(lhs: VReg.zero, rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32EqAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32NeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LtSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LtUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GtSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GtUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LeSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LeUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GeSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GeUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64EqAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64NeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LtSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LtUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GtSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GtUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LeSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LeUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GeSAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GeUAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfAcc(.init(offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotAcc(.init(offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64EqAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64NeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64LtAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64LeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64GtAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfF64GeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF64LtAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF64LeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF64GtAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotF64GeAcc(.init(rhs: VReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32EqImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32NeImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LtSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LtUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GtSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GtUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LeSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32LeUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GeSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32GeUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64EqImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64NeImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LtSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LtUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GtSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GtUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LeSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64LeUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GeSImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64GeUImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI32AndImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotI32AndImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfI64AndImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotI64AndImm(.init(lhs: VReg.zero, imm: Int32(0), offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.outOfFuelTrap(Instruction.NoOperand())
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.callRef(.init(callee: VReg.zero, spAddend: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.returnCallRef(.init(callee: VReg.zero))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNull(.init(condition: LVReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-            do {
-                let inst = Instruction.brIfNotNull(.init(condition: LVReg.zero, offset: Int32(0)))
-                map[inst.headSlot(threadingModel: threadingModel)] = inst.opcodeID
-            }
-        return map
-    }
-}
-
-#endif // WasmDebuggingSupport
