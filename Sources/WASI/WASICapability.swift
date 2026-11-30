@@ -1,5 +1,8 @@
+import Foundation
 import WasmTypes
+#if os(iOS)
 import ios_system
+#endif
 
 /// Wraps an implementation so thrown ``WASIAbi/Errno`` values surface as the
 /// errno return value the ABI expects.
@@ -660,31 +663,20 @@ extension WASIImplementation {
         )
         { caller, arguments in
             try withMemoryBuffer(caller: caller) { buffer in
-                // i(*ii)
-                // buf, bufLen, bufused
-                let path_len = Int(arguments[1].i32)
-                var path = [Int8](repeating: 0, count: path_len)
-                getcwd(&path, path_len);
+                // Let libc size the host allocation from the actual path, not a guest length.
+                guard let path = getcwd(nil, 0) else { throw try WASIAbi.Errno(platformErrno: errno) }
+                defer { free(path) }
+                let bytesWritten = strlen(path) + 1
+                guard bytesWritten <= Int(arguments[1].i32) else { throw WASIAbi.Errno.ERANGE }
 
-                // is "buffer" in path_readlink
-                let retPointer =  UnsafeGuestBufferPointer<UInt8>(
-                    baseAddress: .init(offset: arguments[0].i32),
-                    count: arguments[1].i32)
-                // and "memory" is buffer, "linkBytes" should be path
-                let bytesWritten = min(Int(path.count), path_len)
-                if bytesWritten > 0 {
-                    retPointer.withHostPointer(in: buffer) { hostBuffer in
-                        path.withUnsafeBytes { path in
-                            guard let source = path.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-                            hostBuffer.baseAddress?.update(from: source, count: bytesWritten)
-                        }
-                    }
+                let size = UnsafeGuestPointer<WASIAbi.Size>(offset: arguments[2].i32)
+                try size.raw.withHostPointer(in: buffer, count: MemoryLayout<WASIAbi.Size>.size) { _ in }
+                let destination = UnsafeGuestRawPointer(offset: arguments[0].i32)
+                try destination.withHostPointer(in: buffer, count: bytesWritten) { bytes in
+                    bytes.copyMemory(from: UnsafeRawBufferPointer(start: path, count: bytesWritten))
                 }
-                NSLog("wasmkit ashell_getcwd: \(path)")
+                try size.write(WASIAbi.Size(bytesWritten), to: buffer)
 
-                let retPointerSize = UnsafeGuestPointer<WASIAbi.Size>(offset: arguments[2].i32)
-                retPointerSize.write(WASIAbi.Size(bytesWritten), to: buffer)
-                
                 return [.i32(.init(WASIAbi.Errno.SUCCESS.rawValue))]
             }
         }
@@ -707,13 +699,15 @@ extension WASIImplementation {
             type: .init(parameters: [.i32, .i32], results: [.i32])
         )
         { caller, arguments in
+            #if os(iOS)
             try withMemoryBuffer(caller: caller) { buffer in
                 // i(*i)
                 // command, commandLen
+                let command = try readString(pointer: arguments[0].i32, length: arguments[1].i32, buffer: buffer)
                 let pid = ios_fork();
                 NSLog("wasmkit ashell_system")
 
-                var result = ios_system(try readString(pointer: arguments[0].i32, length: arguments[1].i32, buffer: buffer));
+                var result = ios_system(command);
                 ios_waitpid(pid);
                 ios_releaseThreadId(pid);
                 if (result == 0) {
@@ -727,8 +721,10 @@ extension WASIImplementation {
                 NSLog("wasmkit ashell_system error: \(result)")
                 throw try WASIAbi.Errno(platformErrno: result)
             }
+            #else
+            throw WASIAbi.Errno.ENOSYS
+            #endif
         }
-        
 
         return preview1
     }
