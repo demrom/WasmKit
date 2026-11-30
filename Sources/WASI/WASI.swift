@@ -1,5 +1,7 @@
 import WasmTypes
+#if os(iOS)
 import ios_system
+#endif
 
 @_spi(WASIPlatform) public enum WASIAbi {
     public enum Errno: UInt16, Error, GuestPointee {
