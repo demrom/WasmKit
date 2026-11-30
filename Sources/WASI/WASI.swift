@@ -1298,7 +1298,7 @@ final class WASIImplementation: Sendable {
                 }
                 return entry
             }
-            let buffers = GuestBuffers(iovs: iovs, memory: memory)
+            let buffers = try GuestBuffers(iovs: iovs, memory: memory)
             let fileno = fileEntry.hostFileDescriptor ?? 0
             var nread: WASIAbi.Size = 0
             for index in 0..<buffers.count {
