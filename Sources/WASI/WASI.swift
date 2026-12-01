@@ -1043,15 +1043,11 @@ final class WASIImplementation: Sendable {
                 fsRightsInheriting: .DIRECTORY_INHERITING_RIGHTS
             )
         }
+        let entry = fdTable.withLock { table in table[fileDescriptor] }
         #if os(iOS)
-        // a-Shell: make sure standard descriptors appear as a TTY... if they are.
-        // ios_isatty handles 0, file(stdin), fileno(thread_stdin)...
-        if ios_isatty(Int32(fileDescriptor)) != 0 {
-            // fdstat->fs_filetype = __WASI_FILETYPE_CHARACTER_DEVICE;
-            // fdstat->fs_rights_base = (uint64_t)-1; // all rights
-            // fdstat->fs_rights_base &= ~(__WASI_RIGHTS_FD_SEEK | __WASI_RIGHTS_FD_TELL);
-            // fdstat->fs_rights_inheriting = (uint64_t)-1; // all rights
-            // m3ApiReturn(__WASI_ERRNO_SUCCESS);
+        // A terminal follows the open description across dup2 and exec, not
+        // the original standard-stream slot in the ios_system session.
+        if case .file(let file as any FdWASIFile) = entry, file.isEmulatedTerminal {
             return WASIAbi.FdStat(
                 fsFileType: .CHARACTER_DEVICE,
                 fsFlags: [],
@@ -1073,10 +1069,20 @@ final class WASIImplementation: Sendable {
             )
         }
         #endif
-        let entry = fdTable.withLock { table in table[fileDescriptor] }
         switch entry {
         case .file(let entry):
-            return try entry.fdStat()
+            let attributes = try entry.fdStat()
+            #if os(iOS)
+            // Preview 1 libc distinguishes e.g. /dev/null from a terminal
+            // using seek/tell rights on character devices.
+            if attributes.fsFileType == .CHARACTER_DEVICE, let fd = entry.hostFileDescriptor,
+               Darwin.lseek(fd, 0, SEEK_CUR) >= 0 {
+                return WASIAbi.FdStat(fsFileType: attributes.fsFileType, fsFlags: attributes.fsFlags,
+                                      fsRightsBase: attributes.fsRightsBase.union(.FD_TELL),
+                                      fsRightsInheriting: attributes.fsRightsInheriting)
+            }
+            #endif
+            return attributes
         case .directory:
             return WASIAbi.FdStat(
                 fsFileType: .DIRECTORY,
@@ -1112,10 +1118,7 @@ final class WASIImplementation: Sendable {
     /// Return the attributes of an open file.
     func fd_filestat_get(fd: WASIAbi.Fd) throws -> WASIAbi.Filestat {
         #if os(iOS)
-        // iOS: make descriptors 0,1,2 look like a TTY
-        // TODO: check whether it's actually the TTY, nor something redirected.
-        // And HOW? xz -dcf < testFile.xz > outputFile
-        if (ios_isatty(Int32(fd)) != 0) {
+        if case .file(let file as any FdWASIFile) = fdTable.withLock({ $0[fd] }), file.isEmulatedTerminal {
             return WASIAbi.Filestat(forStdio: true)
         }
         // iOS, not a TTY:
