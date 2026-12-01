@@ -664,7 +664,7 @@ extension WASIImplementation {
         { caller, arguments in
             try withMemoryBuffer(caller: caller) { buffer in
                 // Let libc size the host allocation from the actual path, not a guest length.
-                guard let path = getcwd(nil, 0) else { throw try WASIAbi.Errno(platformErrno: errno) }
+                guard let path = getcwd(nil, 0) else { throw _wasiError(fromErrno: errno) }
                 defer { free(path) }
                 let bytesWritten = strlen(path) + 1
                 guard bytesWritten <= Int(arguments[1].i32) else { throw WASIAbi.Errno.ERANGE }

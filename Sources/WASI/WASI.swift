@@ -1020,7 +1020,7 @@ final class WASIImplementation: Sendable {
                 table[fd] = nil
                 return entry
             }
-            NSLog("WK fd_close (internal): \(entry)")
+            NSLog("%@", "WK fd_close (internal): \(entry)")
             // A borrowed entry (e.g. process stdio) wraps a resource the embedder
             // owns and outlives the guest: the descriptor leaves the guest's table,
             // but the resource behind it stays open.
@@ -1192,7 +1192,7 @@ final class WASIImplementation: Sendable {
         let (access, modification) = try WASIAbi.Timestamp.platformTimeSpec(
             atim: atim, mtim: mtim, fstFlags: fstFlags
         )
-        NSLog("WK fd_filestat_set_times: access= \(access) modification \(modification) entry= \(entry) fileDescriptor= \(rawFd)")
+        NSLog("%@", "WK fd_filestat_set_times: access= \(access) modification \(modification) entry= \(entry) fileDescriptor= \(rawFd)")
         let times = ContiguousArray([_posixTimespec(access), _posixTimespec(modification)])
         return try times.withUnsafeBufferPointer { timesPtr in
             if (futimens(rawFd, timesPtr.baseAddress) != 0) {
@@ -1248,7 +1248,7 @@ final class WASIImplementation: Sendable {
             return preopenPath
         }
 
-        NSLog("WK fd_prestat_dir_name (3): found preopenPath \(String(preopenPath))")
+        NSLog("%@", "WK fd_prestat_dir_name (3): found preopenPath \(String(preopenPath))")
         try preopenPath.withUTF8 { bytes in
             guard bytes.count <= maxPathLength else {
                 throw WASIAbi.Errno.ENAMETOOLONG
@@ -1258,7 +1258,7 @@ final class WASIImplementation: Sendable {
             try path.withHostPointer(in: memory, count: bytes.count) { buffer in
                 UnsafeMutableRawBufferPointer(buffer).copyBytes(from: bytes)
             }
-            NSLog("WK fd_prestat_dir_name: path = \(path)") // and then what?
+            NSLog("%@", "WK fd_prestat_dir_name: path = \(path)") // and then what?
         }
     }
 
@@ -1339,7 +1339,7 @@ final class WASIImplementation: Sendable {
             from dirEntry: any WASIDir
         ) throws -> WASIAbi.Size {
             var entries = try dirEntry.readEntries(cookie: cookie)
-            NSLog("WK readdir entries found: \(entries)")
+            NSLog("%@", "WK readdir entries found: \(entries)")
             defer { entries.close() }
             var bufferUsed: WASIAbi.Size = 0
             let totalBufferSize = buffer.count
@@ -1348,9 +1348,9 @@ final class WASIImplementation: Sendable {
                 do {
                     // Some entries in ~ are not permitted. We just don't display them.
                     (entry, name) = try result.get()
-                    NSLog("WK readdir current: \(entry) = \(name)")
+                    NSLog("%@", "WK readdir current: \(entry) = \(name)")
                 } catch {
-                    NSLog("Unable to read entry \(result)")
+                    NSLog("%@", "Unable to read entry \(result)")
                     continue
                 }
                 do {
@@ -1478,7 +1478,7 @@ final class WASIImplementation: Sendable {
             }
             return entry
         }
-        NSLog("WK internal fd_write on hostFileDescriptor: \(entry.hostFileDescriptor)")
+        NSLog("%@", "WK internal fd_write on hostFileDescriptor: \(entry.hostFileDescriptor)")
         #if os(iOS)
         if (entry.hostFileDescriptor == 4) { // dev/tty --> write on stdout
             // TODO: need to do the same with fd_read, but without delay.
@@ -1540,7 +1540,7 @@ final class WASIImplementation: Sendable {
         if dirFd == FdTable.processDirectorySlot {
             return try withPinnedPath(path) { try $0.attributes(path: path, symlinkFollow: flags.contains(.SYMLINK_FOLLOW)) }
         }
-        NSLog("WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
+        NSLog("%@", "WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
         #if os(iOS)
         // a-Shell: call stat directly, convert into fileStat structure
         // TODO: change this with Swift 6.4 / Xcode 27
@@ -1576,7 +1576,7 @@ final class WASIImplementation: Sendable {
         fstFlags: WASIAbi.FstFlags
     ) throws {
         try requireOrdinaryPathSlots(dirFd)
-        NSLog("WK path_filestat_set_times: path= \(path)")
+        NSLog("%@", "WK path_filestat_set_times: path= \(path)")
         #if os(iOS)
         // at this point, fd is either the directory file descriptor or AT_FDCWD
         var myFd:Int32 = 0
@@ -1684,7 +1684,7 @@ final class WASIImplementation: Sendable {
             }
         #endif
         return try fdTable.withLock { table in
-            NSLog("WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
+            NSLog("%@", "WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
             guard case .directory(let dirEntry) = table[dirFd] else {
                 throw WASIAbi.Errno.ENOTDIR
             }
@@ -1692,7 +1692,7 @@ final class WASIImplementation: Sendable {
                 NSLog("WK path_open: table has no capacity")
                 throw WASIAbi.Errno.ENFILE
             }
-            NSLog("WK path_open: dirEntry: \(dirEntry) path= \(path)")
+            NSLog("%@", "WK path_open: dirEntry: \(dirEntry) path= \(path)")
             let newEntry = try fileSystem.openAt(
                 dirFd: dirEntry,
                 path: path,
@@ -1702,7 +1702,7 @@ final class WASIImplementation: Sendable {
                 fdflags: fdflags,
                 symlinkFollow: dirFlags.contains(.SYMLINK_FOLLOW)
             )
-            NSLog("WK path_open: created new Entry: \(newEntry)")
+            NSLog("%@", "WK path_open: created new Entry: \(newEntry)")
             return try table.push(newEntry)
         }
     }

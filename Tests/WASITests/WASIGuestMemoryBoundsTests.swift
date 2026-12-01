@@ -346,6 +346,17 @@ import WasmTypes
         }
     }
 
+    @Test func directoryEntriesPreserveLiteralPercentSigns() throws {
+        let name = "100%.txt"
+        try withGuest(files: [name: []]) { guest in
+            let buffer: UInt32 = 0x900
+            let result = try guest.call(
+                "fd_readdir", [.i32(Descriptor.directory), .i32(buffer), .i32(256), .i64(0), .i32(Address.result)])
+            #expect(result == [.i32(0)])
+            #expect(String(decoding: guest.memory.read(count: 256, at: buffer), as: UTF8.self).contains(name))
+        }
+    }
+
     /// `fd_readdir` fills the buffer even when the last entry does not fit, and
     /// writes nothing past its end.
     @Test(arguments: [UInt32(0x900), Address.end - 3])
