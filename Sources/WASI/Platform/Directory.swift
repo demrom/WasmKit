@@ -1,6 +1,10 @@
 import Foundation
 import WasmTypes
 
+#if os(iOS)
+    import Darwin
+#endif
+
 struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
@@ -76,8 +80,32 @@ extension DirEntry: WASIDir, FdWASIEntry {
 
         #if os(iOS)
             if !confinesPaths {
-                // Keep the legacy iOS root preopen and synthetic tty behavior.
-                if isSyntheticTTY(path: path) { return FileDescriptor(rawValue: 4) }
+                if isSyntheticTTY(path: path) {
+                    if oflags.contains(.DIRECTORY) { throw WASIAbi.Errno.ENOTDIR }
+                    if oflags.contains([.CREAT, .EXCL]) { throw WASIAbi.Errno.EEXIST }
+                    if !fdflags.subtracting(.APPEND).isEmpty { throw WASIAbi.Errno.ENOTSUP }
+                    // CREAT, TRUNC and APPEND do not modify a terminal. Do not
+                    // mutate the shared socket's open-file description.
+                    typealias SessionTTY = @convention(c) () -> CInt
+                    let global = UnsafeMutableRawPointer(bitPattern: -2)
+                    let commandTTY = dlsym(global, "ios_getCommandTTY").map {
+                        unsafeBitCast($0, to: SessionTTY.self)()
+                    } ?? -1
+                    var tty = commandTTY
+                    if tty < 0, mode == .readOnly, let symbol = dlsym(global, "ios_gettty") {
+                        tty = unsafeBitCast(symbol, to: SessionTTY.self)()
+                    }
+                    guard tty >= 0 else { throw WASIAbi.Errno.ENXIO }
+                    let flags = try valueOrErrno { fcntl(tty, F_GETFL) }
+                    let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
+                    // The app's input stream cannot acquire write rights just
+                    // because the guest requested O_RDWR. Dash falls back to
+                    // a live stdio TTY when the dedicated open is unavailable.
+                    guard (flags & O_ACCMODE) == O_RDWR || (flags & O_ACCMODE) == access else {
+                        throw WASIAbi.Errno.EACCES
+                    }
+                    return FileDescriptor(rawValue: try valueOrErrno { fcntl(tty, F_DUPFD_CLOEXEC, 5) })
+                }
                 let permissions = FileDescriptor.FilePermissions(rawValue: 0o644)
                 if preopenPath == "/" && !path.hasPrefix("/") {
                     do {

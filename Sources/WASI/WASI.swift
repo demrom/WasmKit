@@ -1048,10 +1048,12 @@ final class WASIImplementation: Sendable {
     /// Get the attributes of a file descriptor.
     /// - Parameter fileDescriptor: File descriptor to get attribute.
     func fd_fdstat_get(fileDescriptor: UInt32) throws -> WASIAbi.FdStat {
+        let entry = fdTable.withLock { table in table[fileDescriptor] }
         #if os(iOS)
-        // a-Shell: make sure standard descriptors appear as a TTY... if they are.
-        // ios_isatty handles 0, file(stdin), fileno(thread_stdin)...
-        if ios_isatty(Int32(fileDescriptor)) != 0 {
+        // Only borrowed stdio uses the session's legacy slot-based TTY check.
+        // An opened terminal gets its type and access mode from its own entry.
+        if fileDescriptor < 3, case .file(let file) = entry, file is StdioFileEntry,
+           ios_isatty(Int32(fileDescriptor)) != 0 {
             // fdstat->fs_filetype = __WASI_FILETYPE_CHARACTER_DEVICE;
             // fdstat->fs_rights_base = (uint64_t)-1; // all rights
             // fdstat->fs_rights_base &= ~(__WASI_RIGHTS_FD_SEEK | __WASI_RIGHTS_FD_TELL);
@@ -1078,7 +1080,6 @@ final class WASIImplementation: Sendable {
             )
         }
         #endif
-        let entry = fdTable.withLock { table in table[fileDescriptor] }
         switch entry {
         case .file(let entry):
             return try entry.fdStat()
@@ -1281,40 +1282,6 @@ final class WASIImplementation: Sendable {
             return fileEntry
         }
         NSLog("WK internal fd_read on hostFileDescriptor: \(fileEntry.hostFileDescriptor)")
-        #if os(iOS)
-        if (fileEntry as? RegularFileEntry)?.isSyntheticTTY == true {
-            // TODO: need to do the same with fd_read, but without delay.
-            NSLog("WK internal fd_read: tty detected")
-            let fileEntry = try fdTable.withLock { table -> any WASIFile in
-                guard case .file(let entry) = table[0] else {
-                    throw WASIAbi.Errno.EBADF
-                }
-                return entry
-            }
-            let buffers = try GuestBuffers(iovs: iovs, memory: memory)
-            let fileno = fileEntry.hostFileDescriptor ?? 0
-            var nread: WASIAbi.Size = 0
-            for index in 0..<buffers.count {
-                let bufferRead = try buffers.withHostBuffer(at: index) {
-                    var nread: Int = 0
-                    let base = $0.baseAddress
-                    if ($0.count > 0) {
-                        var charRead: UInt8 = 0
-                        var position: Int = 0
-                        while (position < $0.count) {
-                            if (read(fileno, &charRead, 1) != 1) { break }
-                            $0[position] = charRead
-                            position += 1
-                            nread += 1
-                        }
-                    }
-                    return nread
-                }
-                nread += WASIAbi.Size(bufferRead)
-            }
-            return nread
-        }
-        #endif
         return try fileEntry.read(into: GuestBuffers(iovs: iovs, memory: memory))
     }
 
@@ -1467,19 +1434,6 @@ final class WASIImplementation: Sendable {
             return entry
         }
         NSLog("%@", "WK internal fd_write on hostFileDescriptor: \(entry.hostFileDescriptor)")
-        #if os(iOS)
-        if (entry as? RegularFileEntry)?.isSyntheticTTY == true {
-            // TODO: need to do the same with fd_read, but without delay.
-            NSLog("WK internal fd_write: tty detected")
-            let entry = try fdTable.withLock { table -> any WASIFile in
-                guard case .file(let entry) = table[1] else {
-                    throw WASIAbi.Errno.EBADF
-                }
-                return entry
-            }
-            return try entry.write(vectored: GuestBuffers(iovs: ioVectors, memory: memory))
-        }
-        #endif
         return try entry.write(vectored: GuestBuffers(iovs: ioVectors, memory: memory))
     }
 
