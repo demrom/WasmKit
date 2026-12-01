@@ -1,6 +1,15 @@
 import Foundation
 import WasmTypes
 
+#if os(iOS)
+    import Darwin
+
+    private typealias OpenWorkerNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
+    private let openWorkerNullDevice = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_null_device").map {
+        unsafeBitCast($0, to: OpenWorkerNullDevice.self)
+    }
+#endif
+
 struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
@@ -84,6 +93,17 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
+            // The ExtensionKit sandbox can deny traversing /dev. Grant just
+            // the fixed null device to restored guests, never the directory.
+            if confinesPaths, preopenPath == "/", (path == "dev/null" || path == "/dev/null"),
+               oflags.isEmpty, fdflags.isEmpty, let openWorkerNullDevice {
+                let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
+                var opened: CInt = -1
+                let error = openWorkerNullDevice(access, &opened)
+                if error != 0 { throw _wasiError(fromErrno: error) }
+                guard opened >= 0 else { throw WASIAbi.Errno.EIO }
+                return FileDescriptor(rawValue: opened)
+            }
             if !confinesPaths {
                 // Legacy commands may reach /dev/tty without a /dev preopen.
                 if usesLegacyTTY(path) { return FileDescriptor(rawValue: 4) }
