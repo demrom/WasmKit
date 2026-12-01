@@ -295,8 +295,9 @@ extension WASIBridgeToHost {
                     // never from the ambient cwd or a confined preopen.
                     fd = try directory.open(at: path, .readOnly, options: options, permissions: [])
                 } else {
-                    fd = try SandboxPrimitives.openAt(start: directory, path: guestPath,
-                                                      mode: .readOnly, options: options, permissions: [])
+                    fd = try SandboxPrimitives.openAt(
+                        start: directory, path: guestPath,
+                        mode: .readOnly, options: options, permissions: [])
                 }
                 defer { try? fd.close() }
                 var attributes = stat()
