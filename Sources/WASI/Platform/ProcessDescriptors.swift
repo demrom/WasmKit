@@ -333,7 +333,7 @@ extension WASIBridgeToHost {
             #if os(iOS)
                 var directory = stat()
                 var root = stat()
-                return Darwin.fstat(fd.rawValue, &directory) == 0 && Darwin.stat("/", &root) == 0
+                return Darwin.fstat(fd.rawValue, &directory) == 0 && fstatat(AT_FDCWD, "/", &root, AT_SYMLINK_NOFOLLOW) == 0
                     && directory.st_dev == root.st_dev && directory.st_ino == root.st_ino
             #else
                 return false
