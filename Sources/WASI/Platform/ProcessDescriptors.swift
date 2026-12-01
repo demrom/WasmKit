@@ -275,16 +275,29 @@ extension WASIBridgeToHost {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
             return try withDescriptorTransfer {
-                let directory = try underlying.fdTable.withLock { try Self.duplicateProcessDirectory(in: $0, slot: slot) }
-                defer { _ = Darwin.close(directory) }
-                // Do not enter the legacy iOS path_open fallback through the
-                // process-wide cwd. Nonblocking prevents a FIFO from hanging
-                // admission before we can inspect the opened file's type.
+                let (directory, legacyRoot) = try underlying.fdTable.withLock { table in
+                    let entry = try Self.processDirectory(in: table, slot: slot)
+                    let copy = try valueOrErrno { fcntl(entry.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                    return (FileDescriptor(rawValue: copy), entry.preopenPath == "/" && !entry.confinesPaths)
+                }
+                defer { try? directory.close() }
+                let guestPath = GuestPath(path)
+                guard !guestPath.isAbsolute else { throw WASIAbi.Errno.EPERM }
+                // Nonblocking prevents a FIFO from hanging admission before
+                // we can inspect the opened file's type.
                 var options: FileDescriptor.OpenOptions = [.nonBlocking]
                 if path.hasSuffix("/") { options.insert(.directory) }
-                let fd = try SandboxPrimitives.openAt(
-                    start: FileDescriptor(rawValue: directory), path: GuestPath(path),
-                    mode: .readOnly, options: options, permissions: [])
+                let fd: FileDescriptor
+                if legacyRoot && Self.isIOSHostRoot(directory) {
+                    // iOS permits lookup of a file in the app's container
+                    // without granting a readable FD for each ancestor (e.g.
+                    // /private). Let the kernel walk from the verified root,
+                    // never from the ambient cwd or a confined preopen.
+                    fd = try directory.open(at: path, .readOnly, options: options, permissions: [])
+                } else {
+                    fd = try SandboxPrimitives.openAt(start: directory, path: guestPath,
+                                                      mode: .readOnly, options: options, permissions: [])
+                }
                 defer { try? fd.close() }
                 var attributes = stat()
                 try valueOrErrno { Darwin.fstat(fd.rawValue, &attributes) }
@@ -301,17 +314,30 @@ extension WASIBridgeToHost {
 
     #if canImport(Darwin)
         private static func duplicateProcessDirectory(in table: FdTable, slot: UInt32) throws -> CInt {
-            let directory: DirEntry
+            let directory = try processDirectory(in: table, slot: slot)
+            return try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+        }
+
+        private static func processDirectory(in table: FdTable, slot: UInt32) throws -> DirEntry {
             if slot == processWorkingDirectorySlot {
                 guard let cwd = table.processDirectory else { throw WASIAbi.Errno.EBADF }
-                directory = cwd.entry
-            } else {
-                guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-                guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
-                guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
-                directory = builtin
+                return cwd.entry
             }
-            return try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+            guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+            guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
+            guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+            return builtin
+        }
+
+        private static func isIOSHostRoot(_ fd: FileDescriptor) -> Bool {
+            #if os(iOS)
+                var directory = stat()
+                var root = stat()
+                return Darwin.fstat(fd.rawValue, &directory) == 0 && Darwin.stat("/", &root) == 0
+                    && directory.st_dev == root.st_dev && directory.st_ino == root.st_ino
+            #else
+                return false
+            #endif
         }
 
         private static func fileType(_ fd: CInt) throws -> mode_t {
