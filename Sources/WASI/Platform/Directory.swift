@@ -107,9 +107,13 @@ extension DirEntry: WASIDir, FdWASIEntry {
             if !confinesPaths {
                 // Legacy commands may reach /dev/tty without a /dev preopen.
                 if usesLegacyTTY(path) {
-                    // Resolve the session terminal, not an unrelated process FD.
+                    guard oflags.isEmpty, fdflags.isEmpty else { throw WASIAbi.Errno.EINVAL }
+                    // The command terminal shares a duplex endpoint with its
+                    // session input. The separate legacy pager stream remains
+                    // read-only and must not be used for O_RDWR.
                     typealias SessionTTY = @convention(c) () -> CInt
-                    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ios_gettty") else {
+                    let accessor = mode == .readWrite ? "ios_getstdin" : "ios_gettty"
+                    guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), accessor) else {
                         throw WASIAbi.Errno.ENXIO
                     }
                     let tty = unsafeBitCast(symbol, to: SessionTTY.self)()
