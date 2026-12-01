@@ -1,6 +1,15 @@
 import Foundation
 import WasmTypes
 
+#if os(iOS)
+    import Darwin
+
+    private typealias OpenWorkerNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
+    private let openWorkerNullDevice = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_null_device").map {
+        unsafeBitCast($0, to: OpenWorkerNullDevice.self)
+    }
+#endif
+
 struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
@@ -75,6 +84,21 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
+            // The worker may not be able to traverse /dev. Ask for the fixed
+            // null device, never a path or the directory containing it.
+            if confinesPaths, preopenPath == "/", path == "dev/null" || path == "/dev/null",
+                oflags.isEmpty, fdflags.isEmpty, let openWorkerNullDevice
+            {
+                let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
+                var opened: CInt = -1
+                let error = openWorkerNullDevice(access, &opened)
+                if error == 0 {
+                    guard opened >= 0 else { throw WASIAbi.Errno.EIO }
+                    return FileDescriptor(rawValue: opened)
+                }
+                // A host can export the callback without an active broker.
+                if error != ENOTSUP { throw _wasiError(fromErrno: error) }
+            }
             if !confinesPaths {
                 // Keep the legacy iOS root preopen and synthetic tty behavior.
                 if isSyntheticTTY(path: path) { return FileDescriptor(rawValue: 4) }
