@@ -201,7 +201,7 @@ extension Instance {
             default: throw WasmKitError("Indexed fork requires integer mutable globals")
             }
         }
-        let bytes = memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { Array($0) }
+        let bytes = try memory.withUnsafeBufferPointer(offset: 0, count: memory.byteCount) { Array($0) }
         // A segment's only mutable state is whether it has been dropped.
         // An originally empty segment is observationally identical to a
         // dropped segment. The child already has its own payload and refs.
