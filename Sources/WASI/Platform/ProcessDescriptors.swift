@@ -150,7 +150,8 @@ extension WASIBridgeToHost {
         #if canImport(Darwin)
             try underlying.fdTable.withLock { table in
                 guard !table.isClosed, let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-                guard case .file(let file) = entry, (file as? RegularFileEntry)?.isSyntheticTTY != true,
+                // A raw descriptor has no way to carry the emulated terminal type.
+                guard case .file(let file) = entry, (file as? RegularFileEntry)?.isEmulatedTerminal != true,
                     let descriptor = file.hostFileDescriptor
                 else { throw WASIAbi.Errno.ENOTSUP }
                 return try valueOrErrno { fcntl(descriptor, F_DUPFD_CLOEXEC, 5) }
@@ -246,6 +247,60 @@ extension WASIBridgeToHost {
         }
     }
 
+    /// Borrow an executable image opened within a built-in guest directory.
+    /// The caller resolves the virtual cwd or preopen to a guest slot and
+    /// supplies a relative path. Lookup never consults the host cwd. The image
+    /// must be a regular file marked executable; format validation belongs to
+    /// the caller, which must read this descriptor instead of reopening a path.
+    /// `UInt32(Int32.max)` addresses the retained process working directory.
+    /// The callback runs without the descriptor-table lock, with pthread
+    /// cancellation disabled until the borrowed descriptor is closed.
+    @_spi(WASIPlatform) public func withProcessExecutable<Result>(
+        directory slot: UInt32, path: String, _ body: (CInt) throws -> Result
+    ) throws -> Result {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            // Older kernels do not guarantee that openat enforces this flag.
+            guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
+            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+            guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+            return try withDescriptorTransfer {
+                let directory = try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    let source: FileDescriptor
+                    if slot == UInt32(Int32.max) {
+                        guard let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
+                        source = cwd
+                    } else {
+                        guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                        guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
+                        guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+                        source = builtin.fd
+                    }
+                    return try valueOrErrno { fcntl(source.rawValue, F_DUPFD_CLOEXEC, 5) }
+                }
+                defer { _ = Darwin.close(directory) }
+                // Resolve in one kernel lookup: the process may be allowed to
+                // search an intermediate directory without permission to read it.
+                let fd = Darwin.openat(directory, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+                guard fd >= 0 else {
+                    let error = errno
+                    if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
+                    throw try WASIAbi.Errno(platformErrno: error)
+                }
+                defer { _ = Darwin.close(fd) }
+                var attributes = stat()
+                try valueOrErrno { Darwin.fstat(fd, &attributes) }
+                guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
+                    throw WASIAbi.Errno.EACCES
+                }
+                return try body(fd)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     #if canImport(Darwin)
         private static func vacantProcessSlot(in table: FdTable, minimum: UInt32) throws -> UInt32 {
             var slot = minimum
@@ -259,9 +314,11 @@ extension WASIBridgeToHost {
 
         private static func copyProcessEntry(_ entry: FdEntry) throws -> FdEntry {
             switch entry {
-            case .file(let file as FdWASIFile) where (file as? RegularFileEntry)?.isSyntheticTTY != true:
+            case .file(let file as FdWASIFile):
                 let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
-                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode))
+                let terminal = (file as? RegularFileEntry)?.isEmulatedTerminal ?? false
+                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode,
+                                              isEmulatedTerminal: terminal))
             case .directory(let directory as DirEntry):
                 let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
                 // The open directory is duplicated, not its preopen name.
@@ -344,7 +401,8 @@ extension WASIBridgeToHost {
                         let guestAccess: FileAccessMode?
                         switch entry {
                         case .file(let file as FdWASIFile) where exact || file is RegularFileEntry:
-                            guard (file as? RegularFileEntry)?.isSyntheticTTY != true else { throw WASIAbi.Errno.ENOTSUP }
+                            // A snapshot restores a generic file and would lose the guest terminal type.
+                            guard (file as? RegularFileEntry)?.isEmulatedTerminal != true else { throw WASIAbi.Errno.ENOTSUP }
                             source = file.fd.rawValue
                             let hostAccess = try Self.transferableFileMode(source, slot: slot, allowStreamSocket: exact)
                             guard exact ? hostAccess.isSuperset(of: file.accessMode) : hostAccess == file.accessMode else {
