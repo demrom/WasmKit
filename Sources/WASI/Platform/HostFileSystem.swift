@@ -91,9 +91,6 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
                 }
                 return try install(.file(RegularFileEntry(fd: hostFd, accessMode: accessMode)))
             } catch {
-                #if os(iOS)
-                    if directory.usesLegacyTTY(path) { throw error } // Borrowed /dev/tty.
-                #endif
                 throw CleanupFailure.preserving(error, cleanup: hostFd.close)
             }
         }
