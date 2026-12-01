@@ -1,4 +1,7 @@
 import WasmTypes
+#if canImport(Darwin)
+    import Darwin
+#endif
 
 /// A bridge that connects WebAssembly System Interface (WASI) calls to the host system.
 ///
@@ -103,6 +106,24 @@ public final class WASIBridgeToHost: Sendable {
             }
             return options
         }
+
+        #if canImport(Darwin)
+            /// The embedder's command terminal uses borrowed duplex sockets.
+            /// Keep the slot-specific mode for file and pipe redirects.
+            @_spi(WASIPlatform) public func withCommandStdio(stdin: CInt, stdout: CInt, stderr: CInt) -> FileSystemOptions {
+                var options = self
+                options.initializeStdio = { table in
+                    for (slot, fd) in [stdin, stdout, stderr].enumerated() {
+                        var info = stat()
+                        let flags = fcntl(fd, F_GETFL)
+                        let duplex = flags >= 0 && (flags & O_ACCMODE) == O_RDWR && fstat(fd, &info) == 0 && (info.st_mode & S_IFMT) == S_IFSOCK
+                        let access: FileAccessMode = duplex ? [.read, .write] : (slot == 0 ? .read : .write)
+                        table[UInt32(slot)] = .file(StdioFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: access))
+                    }
+                }
+                return options
+            }
+        #endif
 
         /// Configures the file system options with custom standard I/O resources.
         ///
