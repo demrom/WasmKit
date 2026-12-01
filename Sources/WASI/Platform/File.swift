@@ -1,7 +1,13 @@
 import WasmTypes
 import Foundation
 #if os(iOS)
+    import Darwin
     import ios_system
+
+    private typealias IsLogicalTerminal = @convention(c) (CInt) -> CInt
+    private let isLogicalTerminal = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_is_logical_terminal").map {
+        unsafeBitCast($0, to: IsLogicalTerminal.self)
+    }
 #endif
 
 protocol FdWASIEntry: WASIEntry {
@@ -18,6 +24,14 @@ protocol FdWASIFile: WASIFile, FdWASIEntry {
 }
 
 extension FdWASIFile {
+    var presentsTerminal: Bool {
+        #if os(iOS)
+            return isEmulatedTerminal || isLogicalTerminal?(fd.rawValue) == 1
+        #else
+            return isEmulatedTerminal
+        #endif
+    }
+
     func fdStat() throws -> WASIAbi.FdStat {
         var fsRightsBase: WASIAbi.Rights = []
         if accessMode.contains(.read) {
