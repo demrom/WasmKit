@@ -20,6 +20,7 @@
 
         private var vm: SystemVirtualMemory
         private(set) var committedSize: Int
+        private let allowsRelocation: Bool
 
         var baseAddress: UnsafeMutableRawPointer { vm.base }
         var reservationSize: Int { vm.reservationBytes }
@@ -34,15 +35,44 @@
                 }
                 self.vm = vm
                 self.committedSize = committedSize
+                self.allowsRelocation = false
             #else
                 throw Trap(.initialMemorySizeExceedsLimit(byteSize: committedSize))
             #endif
         }
 
+        #if canImport(Darwin)
+            init(snapshotFD: Int32, snapshotOffset: Int, snapshotSize: Int, reservationSize: Int, allowsRelocation: Bool) throws {
+                guard let vm = SystemVirtualMemory(reservationBytes: reservationSize, commitBytes: 0) else {
+                    throw Trap(.initialMemorySizeExceedsLimit(byteSize: snapshotSize))
+                }
+                guard vm.mapPrivateFile(snapshotFD, offset: snapshotOffset, byteCount: snapshotSize) else {
+                    vm.deallocate()
+                    throw Trap(.initialMemorySizeExceedsLimit(byteSize: snapshotSize))
+                }
+                self.vm = vm
+                self.committedSize = snapshotSize
+                self.allowsRelocation = allowsRelocation
+            }
+            mutating func replaceWithSnapshot(_ descriptor: Int32, offset: Int, byteCount: Int) throws {
+                guard vm.mapPrivateFile(descriptor, offset: offset, byteCount: byteCount) else {
+                    throw Trap(.initialMemorySizeExceedsLimit(byteSize: byteCount))
+                }
+                committedSize = byteCount
+            }
+        #endif
+
         mutating func grow(to newCommittedSize: Int) throws {
             precondition(newCommittedSize >= committedSize)
-            guard newCommittedSize <= reservationSize else {
-                throw Trap(.memoryOutOfBounds)
+            if newCommittedSize > reservationSize {
+                guard allowsRelocation, let replacement = SystemVirtualMemory(
+                    reservationBytes: newCommittedSize, commitBytes: newCommittedSize)
+                else { throw Trap(.memoryOutOfBounds) }
+                replacement.base.copyMemory(from: vm.base, byteCount: committedSize)
+                vm.deallocate()
+                vm = replacement
+                committedSize = newCommittedSize
+                return
             }
             let delta = newCommittedSize - committedSize
             guard delta > 0 else { return }

@@ -49,7 +49,7 @@
                                                        7, 10, 1, 6, 109, 101, 109, 111, 114, 121, 2, 0])
                     let instance = try module.instantiate(store: Store(engine: Engine()))
                     let memory = try #require(instance.exports[memory: "memory"])
-                    memory.withUnsafeMutableBufferPointer(offset: 16, count: 5) { image in
+                    try memory.withUnsafeMutableBufferPointer(offset: 16, count: 5) { image in
                         Array("image".utf8).withUnsafeBytes { image.copyMemory(from: $0) }
                     }
                     let calls = try #require(replacement.wasiHostModules(Memory.self)["wasi_snapshot_preview1"]?.functions)
@@ -57,7 +57,7 @@
                     let args: [Value] = [.i32(cwd), .i32(1), .i32(16), .i32(5), .i32(0),
                                          .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(32)]
                     #expect(try open.implementation(memory, args) == [.i32(0)])
-                    let slot = memory.withUnsafeBufferPointer(offset: 32, count: 4) { $0.loadUnaligned(as: UInt32.self) }
+                    let slot = try memory.withUnsafeBufferPointer(offset: 32, count: 4) { $0.loadUnaligned(as: UInt32.self) }
                     let opened = try replacement.duplicateProcessHostDescriptor(slot, writing: false)
                     defer { _ = Darwin.close(opened) }
                     var byte: UInt8 = 0

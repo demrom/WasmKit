@@ -74,7 +74,7 @@ struct ProcessImagePreparationTests {
         var imports = Imports()
         imports.define(module: "observer", name: "memory", memory)
         #expect(throws: WasmKitError.self) { try module.prepareWASICommand(store: store, imports: imports) }
-        memory.withUnsafeMutableBufferPointer(offset: 0, count: 1) { bytes in
+        try memory.withUnsafeMutableBufferPointer(offset: 0, count: 1) { bytes in
             #expect(bytes[0] == 0)
         }
     }

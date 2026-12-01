@@ -63,11 +63,11 @@ import WAT
         let parentMemory = try #require(parent.exports[memory: "memory"])
         let childMemory = try #require(child.exports[memory: "memory"])
         #expect(childMemory.byteCount == 131072)
-        childMemory.withUnsafeMutableBufferPointer(offset: 65536, count: 1) { bytes in
+        try childMemory.withUnsafeMutableBufferPointer(offset: 65536, count: 1) { bytes in
             #expect(bytes[0] == 82)
             bytes[0] = 88
         }
-        #expect(parentMemory.withUnsafeBufferPointer(offset: 65536, count: 1) { $0[0] } == 82)
+        #expect(try parentMemory.withUnsafeBufferPointer(offset: 65536, count: 1) { $0[0] } == 82)
         #expect(throws: WasmKitError.self) {
             _ = try module.restoreIndexedForkStore(snapshot, imageSHA256: [UInt8](repeating: 1, count: 32),
                                                     store: childStore, imports: imports(childStore))

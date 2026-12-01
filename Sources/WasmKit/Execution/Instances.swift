@@ -871,6 +871,29 @@ struct MemoryEntity: ~Copyable {
         }
     #endif
 
+    #if canImport(Darwin) && !$Embedded
+        /// Called on a parked indexed-fork child, before compiling or executing guest code.
+        mutating func restorePrivateFile(_ descriptor: Int32, offset: Int, byteCount: Int,
+            engineConfiguration: EngineConfiguration, resourceLimiter: any ResourceLimiter) throws {
+            guard !limit.isMemory64, sharedParkingLot == nil, byteCount >= self.byteCount,
+                byteCount % Self.pageSize == 0, UInt64(byteCount / Self.pageSize) <= maxPageCount,
+                try resourceLimiter.limitMemoryGrowth(to: byteCount)
+            else { throw WasmKitError("Indexed fork private memory exceeds its limits") }
+            if case .mprotect(var mapped) = storage {
+                try mapped.replaceWithSnapshot(descriptor, offset: offset, byteCount: byteCount)
+                storage = .mprotect(mapped)
+                return
+            }
+            let allowsRelocation = engineConfiguration.memoryBoundsChecking == .software
+            let reservationSize = allowsRelocation ? max(byteCount, 64 * 1024 * 1024)
+                : MprotectLinearMemory.wasm32ReservationSize(offsetGuardSize: engineConfiguration.memoryOffsetGuardSize)
+            let mapped = try MprotectLinearMemory(snapshotFD: descriptor, snapshotOffset: offset,
+                snapshotSize: byteCount, reservationSize: reservationSize, allowsRelocation: allowsRelocation)
+            storage.deallocate()
+            storage = .mprotect(mapped)
+        }
+    #endif
+
     deinit {
         // Frees the inline `.mprotect`/`.malloc` backing. `.shared` is a no-op: ARC
         // releases the ref-counted backing when `storage` is torn down.

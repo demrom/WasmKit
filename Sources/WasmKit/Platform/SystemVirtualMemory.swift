@@ -59,6 +59,20 @@
             return Self.commit(base, offset: offset, byteCount: byteCount)
         }
 
+        #if canImport(Darwin)
+            /// Replace only the first pages of this owned reservation with writable COW mappings.
+            /// The untouched tail remains anonymous and can be committed by memory.grow.
+            func mapPrivateFile(_ descriptor: Int32, offset: Int, byteCount: Int) -> Bool {
+                let page = Int(getpagesize())
+                guard descriptor >= 0, offset >= 0, offset % page == 0,
+                    byteCount >= 0, byteCount <= reservationBytes, byteCount % page == 0
+                else { return false }
+                guard byteCount > 0 else { return true }
+                return mmap(base, byteCount, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED,
+                    descriptor, off_t(offset)) == base
+            }
+        #endif
+
         /// Release the entire reservation.
         func deallocate() {
             Self.release(base, reservationBytes: reservationBytes)
