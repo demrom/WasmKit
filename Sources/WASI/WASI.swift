@@ -1047,7 +1047,7 @@ final class WASIImplementation: Sendable {
         #if os(iOS)
         // A terminal follows the open description across dup2 and exec, not
         // the original standard-stream slot in the ios_system session.
-        if case .file(let file as any FdWASIFile) = entry, file.isEmulatedTerminal {
+        if case .file(let file as any FdWASIFile) = entry, file.presentsTerminal {
             return WASIAbi.FdStat(
                 fsFileType: .CHARACTER_DEVICE,
                 fsFlags: [],
@@ -1118,7 +1118,7 @@ final class WASIImplementation: Sendable {
     /// Return the attributes of an open file.
     func fd_filestat_get(fd: WASIAbi.Fd) throws -> WASIAbi.Filestat {
         #if os(iOS)
-        if case .file(let file as any FdWASIFile) = fdTable.withLock({ $0[fd] }), file.isEmulatedTerminal {
+        if case .file(let file as any FdWASIFile) = fdTable.withLock({ $0[fd] }), file.presentsTerminal {
             return WASIAbi.Filestat(forStdio: true)
         }
         // iOS, not a TTY:

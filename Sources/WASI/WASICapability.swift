@@ -1,6 +1,14 @@
 import WasmTypes
 import ios_system
 
+#if os(iOS)
+    import Darwin
+
+    private let workerGuestCheckpoint = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_guest_checkpoint").map {
+        unsafeBitCast($0, to: (@convention(c) () -> Void).self)
+    }
+#endif
+
 /// Wraps an implementation so thrown ``WASIAbi/Errno`` values surface as the
 /// errno return value the ABI expects.
 func wasiFunction<M: GuestMemory & SendableMetatype>(
@@ -8,6 +16,10 @@ func wasiFunction<M: GuestMemory & SendableMetatype>(
     implementation: @Sendable @escaping (M, [Value]) throws -> [Value]
 ) -> WASIHostFunction<M> {
     return WASIHostFunction(type: type) { caller, arguments in
+        #if os(iOS)
+            // Both engines enter here before any syscall-specific locks.
+            workerGuestCheckpoint?()
+        #endif
         do {
             return try implementation(caller, arguments)
         } catch {
