@@ -91,7 +91,13 @@ extension DirEntry: WASIDir, FdWASIEntry {
                     let commandTTY = dlsym(global, "ios_getCommandTTY").map {
                         unsafeBitCast($0, to: SessionTTY.self)()
                     } ?? -1
-                    var tty = commandTTY
+                    let splitInput = dlsym(global, "ios_getSplitCommandTTYInput").map {
+                        unsafeBitCast($0, to: SessionTTY.self)()
+                    } ?? -1
+                    // The cooked input relay owns the raw socket's read side.
+                    // A single guest descriptor cannot represent both streams.
+                    if splitInput >= 0, mode == .readWrite { throw WASIAbi.Errno.ENOTSUP }
+                    var tty = splitInput >= 0 && mode == .readOnly ? splitInput : commandTTY
                     if tty < 0, mode == .readOnly, let symbol = dlsym(global, "ios_gettty") {
                         tty = unsafeBitCast(symbol, to: SessionTTY.self)()
                     }
