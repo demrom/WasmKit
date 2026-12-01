@@ -277,22 +277,23 @@ extension WASIBridgeToHost {
             return try withDescriptorTransfer {
                 let directory = try underlying.fdTable.withLock { try Self.duplicateProcessDirectory(in: $0, slot: slot) }
                 defer { _ = Darwin.close(directory) }
-                // Do not enter the legacy iOS path_open fallback through the
-                // process-wide cwd. Nonblocking prevents a FIFO from hanging
-                // admission before we can inspect the opened file's type.
-                var options: FileDescriptor.OpenOptions = [.nonBlocking]
-                if path.hasSuffix("/") { options.insert(.directory) }
-                let fd = try SandboxPrimitives.openAt(
-                    start: FileDescriptor(rawValue: directory), path: GuestPath(path),
-                    mode: .readOnly, options: options, permissions: [])
-                defer { try? fd.close() }
+                // Like WebView, resolve beneath the retained directory in one
+                // kernel lookup. iOS permits searching intermediate directories
+                // that the app cannot open for reading during a component walk.
+                guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+                let fd = Darwin.openat(directory, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+                guard fd >= 0 else {
+                    let error = errno
+                    if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
+                    throw try WASIAbi.Errno(platformErrno: error)
+                }
+                defer { _ = Darwin.close(fd) }
                 var attributes = stat()
-                try valueOrErrno { Darwin.fstat(fd.rawValue, &attributes) }
+                try valueOrErrno { Darwin.fstat(fd, &attributes) }
                 guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
                     throw WASIAbi.Errno.EACCES
                 }
-                try valueOrErrno { fcntl(fd.rawValue, F_SETFD, FD_CLOEXEC) }
-                return try body(fd.rawValue)
+                return try body(fd)
             }
         #else
             throw WASIAbi.Errno.ENOTSUP

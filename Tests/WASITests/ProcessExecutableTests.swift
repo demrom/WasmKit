@@ -20,6 +20,15 @@
             }
             try writeImage(advertised.appendingPathComponent("image"), 82)
             try writeImage(advertised.appendingPathComponent("no-execute"), 69, mode: 0o600)
+            let searchOnly = advertised.appendingPathComponent("search-only", isDirectory: true)
+            try fm.createDirectory(at: searchOnly, withIntermediateDirectories: false)
+            try writeImage(searchOnly.appendingPathComponent("image"), 83)
+            let movedSearchOnly = moved.appendingPathComponent("search-only", isDirectory: true)
+            defer {
+                _ = chmod(searchOnly.path, 0o700)
+                _ = chmod(movedSearchOnly.path, 0o700)
+            }
+            try #require(chmod(searchOnly.path, 0o100) == 0)
             try writeImage(base.appendingPathComponent("outside"), 88)
             try fm.createSymbolicLink(atPath: advertised.appendingPathComponent("inside-link").path, withDestinationPath: "image")
             try fm.createSymbolicLink(atPath: advertised.appendingPathComponent("outside-link").path, withDestinationPath: "../outside")
@@ -50,6 +59,12 @@
                     #expect(throws: error) { try bridge.withProcessExecutable(directory: slot, path: path) { _ in } }
                 }
 
+                // Kernel traversal needs search permission, not read permission on the parent.
+                try bridge.withProcessExecutable(directory: 50, path: "search-only/image") { executable in
+                    var byte: UInt8 = 0
+                    #expect(Darwin.read(executable, &byte, 1) == 1)
+                    #expect(byte == 83)
+                }
                 try bridge.withProcessExecutable(directory: 50, path: "inside-link") { executable in
                     let original = moved.appendingPathComponent("image")
                     try fm.removeItem(at: original)
