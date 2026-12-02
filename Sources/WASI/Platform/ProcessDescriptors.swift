@@ -247,6 +247,44 @@ extension WASIBridgeToHost {
         }
     }
 
+    /// Replace the retained cwd with a directory resolved from a guest directory capability.
+    /// On failure the previous cwd remains available.
+    @_spi(WASIPlatform) public func changeProcessDirectory(directory slot: UInt32, path: String) throws {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
+            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+            guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+            try withDescriptorTransfer {
+                let directory = try duplicateProcessDirectory(at: slot)
+                defer { _ = Darwin.close(directory) }
+                // A single confined lookup needs only search permission on intermediate directories.
+                let fd = Darwin.openat(directory, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+                guard fd >= 0 else {
+                    let error = errno
+                    if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
+                    throw try WASIAbi.Errno(platformErrno: error)
+                }
+                let candidate = FileDescriptor(rawValue: fd)
+                let previous: FileDescriptor?
+                do {
+                    previous = try underlying.fdTable.withLock { table in
+                        guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                        let previous = table.processWorkingDirectory
+                        table.processWorkingDirectory = candidate
+                        return previous
+                    }
+                } catch {
+                    try? candidate.close()
+                    throw error
+                }
+                if let previous { try? previous.close() }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Borrow an executable image opened within a built-in guest directory.
     /// The caller resolves the virtual cwd or preopen to a guest slot and
     /// supplies a relative path. Lookup never consults the host cwd. The image
@@ -265,20 +303,7 @@ extension WASIBridgeToHost {
             guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
             return try withDescriptorTransfer {
-                let directory = try underlying.fdTable.withLock { table in
-                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                    let source: FileDescriptor
-                    if slot == UInt32(Int32.max) {
-                        guard let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
-                        source = cwd
-                    } else {
-                        guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-                        guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
-                        guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
-                        source = builtin.fd
-                    }
-                    return try valueOrErrno { fcntl(source.rawValue, F_DUPFD_CLOEXEC, 5) }
-                }
+                let directory = try duplicateProcessDirectory(at: slot)
                 defer { _ = Darwin.close(directory) }
                 // Resolve in one kernel lookup: the process may be allowed to
                 // search an intermediate directory without permission to read it.
@@ -300,6 +325,25 @@ extension WASIBridgeToHost {
             throw WASIAbi.Errno.ENOTSUP
         #endif
     }
+
+    #if (os(macOS) || os(iOS)) && FileSystem
+        private func duplicateProcessDirectory(at slot: UInt32) throws -> CInt {
+            try underlying.fdTable.withLock { table in
+                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                let source: FileDescriptor
+                if slot == UInt32(Int32.max) {
+                    guard let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
+                    source = cwd
+                } else {
+                    guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                    guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
+                    guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+                    source = builtin.fd
+                }
+                return try valueOrErrno { fcntl(source.rawValue, F_DUPFD_CLOEXEC, 5) }
+            }
+        }
+    #endif
 
     #if canImport(Darwin)
         private static func vacantProcessSlot(in table: FdTable, minimum: UInt32) throws -> UInt32 {
