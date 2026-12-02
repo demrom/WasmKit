@@ -83,10 +83,18 @@ extension FdWASIFile {
         }
         var nread: UInt32 = 0
         for index in 0..<buffers.count {
-            nread += UInt32(
-                try buffers.withHostBuffer(at: index) {
-                    try fd.read(into: $0)
-                })
+            var ended = false
+            let count = try buffers.withHostBuffer(at: index) { buffer in
+                let result = try fd.read(into: buffer, allowCommandTerminal: true)
+                // A second terminal read could consume the next EOF or block
+                // after this call has already obtained bytes.
+                ended = result.terminal
+                return result.count
+            }
+            nread += UInt32(count)
+            // A one-shot EOF or short terminal read ends the syscall, not just
+            // this iovec. Do not consume input that belongs to the next read.
+            if ended { break }
         }
         return nread
     }

@@ -24,6 +24,14 @@
     }
 #endif
 
+#if canImport(Darwin)
+    // The embedder recognizes a live terminal input by host descriptor. It
+    // returns -2 to leave the read to WASI, or a POSIX read result otherwise.
+    private let commandTerminalRead = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "ashell_command_terminal_read").map {
+        unsafeBitCast($0, to: (@convention(c) (CInt, UnsafeMutableRawPointer, Int) -> Int).self)
+    }
+#endif
+
 // MARK: - Internal libc indirections
 
 #if canImport(Glibc) || canImport(Android)
@@ -157,14 +165,29 @@ struct FileDescriptor: Sendable, Hashable {
     }
 
     func read(into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
-        guard let base = buffer.baseAddress, buffer.count > 0 else { return 0 }
+        try read(into: buffer, allowCommandTerminal: false).count
+    }
+
+    func read(into buffer: UnsafeMutableRawBufferPointer, allowCommandTerminal: Bool) throws -> (count: Int, terminal: Bool) {
+        guard let base = buffer.baseAddress, buffer.count > 0 else { return (0, false) }
         #if os(iOS)
             workerGuestWaitReadable?(rawValue)
         #endif
+        #if canImport(Darwin)
+            if allowCommandTerminal, let commandTerminalRead {
+                var count: Int
+                repeat { count = commandTerminalRead(rawValue, base, buffer.count) } while count == -1 && errno == EINTR
+                if count != -2 {
+                    if count == -1 { throw _wasiError(fromErrno: errno) }
+                    guard (0...buffer.count).contains(count) else { throw WASIAbi.Errno.EIO }
+                    return (count, true)
+                }
+            }
+        #endif
         #if os(Windows)
-            return try Int(valueOrErrno { _read(rawValue, base, UInt32(min(buffer.count, Int(Int32.max)))) })
+            return (try Int(valueOrErrno { _read(rawValue, base, UInt32(min(buffer.count, Int(Int32.max)))) }), false)
         #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Android) || os(WASI)
-            return try valueOrErrno { _pal_read(rawValue, base, buffer.count) }
+            return (try valueOrErrno { _pal_read(rawValue, base, buffer.count) }, false)
         #else
             throw WASIAbi.Errno.ENOTSUP
         #endif
