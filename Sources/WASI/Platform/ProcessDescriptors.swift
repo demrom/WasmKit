@@ -247,6 +247,11 @@ extension WASIBridgeToHost {
         }
     }
 
+    /// Whether the guest currently has a retained working directory.
+    @_spi(WASIPlatform) public var hasProcessWorkingDirectory: Bool {
+        underlying.fdTable.withLock { $0.processWorkingDirectory != nil }
+    }
+
     /// Replace the retained cwd with a directory resolved from a guest directory capability.
     /// On failure the previous cwd remains available.
     @_spi(WASIPlatform) public func changeProcessDirectory(directory slot: UInt32, path: String) throws {
@@ -258,8 +263,8 @@ extension WASIBridgeToHost {
             try withDescriptorTransfer {
                 let directory = try duplicateProcessDirectory(at: slot)
                 defer { _ = Darwin.close(directory) }
-                // A single confined lookup needs only search permission on intermediate directories.
-                let fd = Darwin.openat(directory, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+                // chdir needs search permission on the destination, not permission to read it.
+                let fd = Darwin.openat(directory, path, O_SEARCH | O_CLOEXEC | O_RESOLVE_BENEATH)
                 guard fd >= 0 else {
                     let error = errno
                     if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }

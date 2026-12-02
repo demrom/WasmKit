@@ -15,20 +15,26 @@
             try fm.createDirectory(at: child, withIntermediateDirectories: true)
             defer {
                 _ = chmod(ancestor.path, 0o700)
+                _ = chmod(child.path, 0o700)
                 try? fm.removeItem(at: root)
             }
             let image = child.appendingPathComponent("image")
             try Data([42]).write(to: image)
             try #require(chmod(image.path, 0o700) == 0)
+            try #require(chmod(child.path, 0o100) == 0)
             try #require(chmod(ancestor.path, 0o100) == 0)
             let fd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
             try #require(fd >= 0)
             defer { _ = Darwin.close(fd) }
             let bridge = try WASIBridgeToHost(fileSystem: .host())
             try bridge.runAndClose { bridge in
-                try bridge.installExactProcessDescriptors([], workingDirectory: fd)
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 50, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
                 let cwd = UInt32(Int32.max)
-                try bridge.changeProcessDirectory(directory: cwd, path: "search-only/child")
+                #expect(!bridge.hasProcessWorkingDirectory)
+                try bridge.changeProcessDirectory(directory: 50, path: "search-only/child")
+                #expect(bridge.hasProcessWorkingDirectory)
                 #expect(throws: WASIAbi.Errno.EPERM) {
                     try bridge.changeProcessDirectory(directory: cwd, path: "..")
                 }
