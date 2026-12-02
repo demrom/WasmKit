@@ -6,6 +6,40 @@
     @_spi(WASIPlatform) import WASI
 
     @Suite struct ProcessExecutableTests {
+        @Test func changesDirectoryThroughSearchOnlyAncestor() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            let ancestor = root.appendingPathComponent("search-only", isDirectory: true)
+            let child = ancestor.appendingPathComponent("child", isDirectory: true)
+            try fm.createDirectory(at: child, withIntermediateDirectories: true)
+            defer {
+                _ = chmod(ancestor.path, 0o700)
+                try? fm.removeItem(at: root)
+            }
+            let image = child.appendingPathComponent("image")
+            try Data([42]).write(to: image)
+            try #require(chmod(image.path, 0o700) == 0)
+            try #require(chmod(ancestor.path, 0o100) == 0)
+            let fd = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = Darwin.close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([], workingDirectory: fd)
+                let cwd = UInt32(Int32.max)
+                try bridge.changeProcessDirectory(directory: cwd, path: "search-only/child")
+                #expect(throws: WASIAbi.Errno.EPERM) {
+                    try bridge.changeProcessDirectory(directory: cwd, path: "..")
+                }
+                try bridge.withProcessExecutable(directory: cwd, path: "image") { descriptor in
+                    var byte: UInt8 = 0
+                    #expect(Darwin.read(descriptor, &byte, 1) == 1)
+                    #expect(byte == 42)
+                }
+            }
+        }
+
         @Test func imageIsOpenedRelativeToTheLiveGuestDirectory() throws {
             guard #available(macOS 26, iOS 26, *) else {
                 let bridge = try WASIBridgeToHost(fileSystem: .host())
