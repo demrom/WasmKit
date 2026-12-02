@@ -85,8 +85,12 @@ extension DirEntry: WASIDir, FdWASIEntry {
 
         #if os(iOS)
             // Exact workers can ask their broker for the fixed null device, not /dev.
+            // Shell write redirections use create/truncate or append; these flags
+            // do not affect this device and are not passed to the broker.
+            let nullOpenFlags: WASIAbi.Oflags = accessMode.contains(.write) ? [.CREAT, .TRUNC] : []
+            let nullFdFlags: WASIAbi.Fdflags = accessMode.contains(.write) ? [.APPEND] : []
             if confinesPaths, preopenPath == "/", (path == "dev/null" || path == "/dev/null"),
-                oflags.isEmpty, fdflags.isEmpty, let openWorkerNullDevice
+                oflags.isSubset(of: nullOpenFlags), fdflags.isSubset(of: nullFdFlags), let openWorkerNullDevice
             {
                 let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
                 var opened: CInt = -1
