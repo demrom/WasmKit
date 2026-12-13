@@ -389,6 +389,20 @@ struct FileDescriptor: Sendable, Hashable {
         #endif
     }
 
+    /// Update a directory-relative entry without following the final symlink.
+    func setTimes(at path: String, access: FileTime, modification: FileTime) throws {
+        #if canImport(Darwin)
+            let times = ContiguousArray([_posixTimespec(access), _posixTimespec(modification)])
+            _ = try times.withUnsafeBufferPointer { timesPtr in
+                try valueOrErrno(retryOnInterrupt: false) {
+                    path.withCString { utimensat(rawValue, $0, timesPtr.baseAddress!, AT_SYMLINK_NOFOLLOW) }
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Removes a file or directory entry relative to this directory
     /// descriptor; the C equivalent is `unlinkat`.
     func remove(at path: String, options: RemoveOptions = []) throws {
@@ -554,6 +568,7 @@ enum PlatformScheduler {
             if options.contains(.append) { flags |= O_APPEND }
             if options.contains(.nonBlocking) { flags |= O_NONBLOCK }
             if options.contains(.noFollow) { flags |= O_NOFOLLOW }
+            if options.contains(.closeOnExec) { flags |= O_CLOEXEC }
             if options.contains(.directory) { flags |= O_DIRECTORY }
             if options.contains(.create) { flags |= O_CREAT }
             if options.contains(.exclusiveCreate) { flags |= O_EXCL }

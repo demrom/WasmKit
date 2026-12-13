@@ -1,6 +1,6 @@
 struct PathResolution {
     private let mode: FileDescriptor.AccessMode
-    private let options: FileDescriptor.OpenOptions
+    private var options: FileDescriptor.OpenOptions
     private let permissions: FileDescriptor.FilePermissions
 
     private let startFd: FileDescriptor
@@ -84,6 +84,7 @@ struct PathResolution {
             // When trying to open an intermediate directory,
             // we can assume it's directory.
             options.insert(.directory)
+            if self.options.contains(.closeOnExec) { options.insert(.closeOnExec) }
             mode = .readOnly
         } else {
             options.formUnion(self.options)
@@ -124,7 +125,7 @@ struct PathResolution {
         }
     }
 
-    mutating func symlink(component: String) throws {
+    mutating func symlink(component: String, preserveTrailingSlash: Bool = false) throws {
         guard resolvedSymlinks < Self.MAX_SYMLINKS else {
             throw WASIAbi.Errno.ELOOP
         }
@@ -136,7 +137,11 @@ struct PathResolution {
         }
         // Symlink contents are interpreted with WASI guest path semantics
         // ('/'-separated, UTF-8), which POSIX hosts share.
-        let linkPath = GuestPath(String(decoding: buffer[..<length], as: UTF8.self))
+        let target = String(decoding: buffer[..<length], as: UTF8.self)
+        let linkPath = GuestPath(target)
+        if preserveTrailingSlash && components.isEmpty && target.hasSuffix("/") {
+            options.insert(.directory)
+        }
 
         guard !linkPath.isAbsolute else {
             // Ban absolute symlink to avoid sandbox-escaping.
@@ -151,10 +156,7 @@ struct PathResolution {
         self.components.append(contentsOf: linkPath.components.reversed())
     }
 
-    mutating func resolve() throws -> FileDescriptor {
-        var resultFd: FileDescriptor? = nil
-        defer { cleanup(keeping: resultFd) }
-
+    private mutating func walk(forMetadata: Bool) throws -> String {
         if path.isAbsolute {
             // POSIX openat(2) interprets absolute path ignoring base directory fd
             // but it leads sandbox-escaping, so reject absolute path here.
@@ -167,9 +169,36 @@ struct PathResolution {
                 break  // no-op
             case .parentDirectory:
                 try parentDirectory()
-            case .regular(let name): try regular(component: name)
+            case .regular(let name):
+                if forMetadata && components.isEmpty {
+                    // Resolve the final symlink inside the same capability.
+                    let attributes = try baseFd.attributes(at: name, options: [.noFollow])
+                    if attributes.fileType.isSymlink {
+                        try symlink(component: name, preserveTrailingSlash: true)
+                    } else {
+                        if options.contains(.directory), !attributes.fileType.isDirectory {
+                            throw WASIAbi.Errno.ENOTDIR
+                        }
+                        return name
+                    }
+                } else {
+                    try regular(component: name)
+                }
             }
         }
+        return "."
+    }
+
+    mutating func withMetadataTarget<Result>(_ body: (FileDescriptor, String) throws -> Result) throws -> Result {
+        defer { cleanup(keeping: nil) }
+        let name = try walk(forMetadata: true)
+        return try body(baseFd, name)
+    }
+
+    mutating func resolve() throws -> FileDescriptor {
+        var resultFd: FileDescriptor? = nil
+        defer { cleanup(keeping: resultFd) }
+        _ = try walk(forMetadata: false)
 
         // If the path resolved without opening any new fd (e.g. "."),
         // dup to avoid returning an aliased fd to the caller.
@@ -183,6 +212,20 @@ struct PathResolution {
 }
 
 extension SandboxPrimitives {
+    // The operation must not follow a final symlink itself. A racing path
+    // replacement may change the entry but cannot redirect the operation.
+    static func withMetadataTarget<Result>(
+        start: FileDescriptor, path: String,
+        _ body: (FileDescriptor, String) throws -> Result
+    ) throws -> Result {
+        guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+        let options: FileDescriptor.OpenOptions = path.hasSuffix("/") ? [.directory, .closeOnExec] : [.closeOnExec]
+        var resolution = PathResolution(
+            baseDirFd: start, mode: .readOnly, options: options, permissions: [], path: GuestPath(path)
+        )
+        return try resolution.withMetadataTarget(body)
+    }
+
     static func openAt(
         start startFd: FileDescriptor,
         path: GuestPath,
