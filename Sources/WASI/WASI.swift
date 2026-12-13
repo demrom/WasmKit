@@ -1640,7 +1640,22 @@ final class WASIImplementation: Sendable {
     ) throws -> WASIAbi.Fd {
         try fdTable.withLock { table in
             NSLog("%@", "WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
-            guard case .directory(let dirEntry) = table[dirFd] else {
+            var base = table[dirFd]
+            #if os(iOS)
+                // Legacy nnn uses Darwin AT_FDCWD for directories and its terminfo file.
+                // Only a live, unrestricted host root permits ambient cwd access.
+                if dirFd == UInt32(bitPattern: AT_FDCWD), base == nil,
+                    oflags.isEmpty || oflags == .DIRECTORY, !fsRightsBase.contains(.FD_WRITE),
+                    !table.usesDirectoryGrants, table.processWorkingDirectory == nil,
+                    table.slots.contains(where: { slot in
+                        guard case .directory(let directory as DirEntry) = table[slot] else { return false }
+                        return directory.isHostRoot && !directory.confinesPaths
+                    })
+                {
+                    base = .directory(DirEntry(preopenPath: nil, fd: FileDescriptor(rawValue: AT_FDCWD)))
+                }
+            #endif
+            guard case .directory(let dirEntry) = base else {
                 throw WASIAbi.Errno.ENOTDIR
             }
             guard table.hasCapacity else {
