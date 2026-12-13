@@ -138,6 +138,139 @@ extension WASIBridgeToHost {
         #endif
     }
 
+    /// Duplicate one native file in the current guest descriptor table on Darwin.
+    /// The caller owns the close-on-exec copy and must close it. Callers using
+    /// POSIX thread cancellation must mask cancellation until the copy is closed
+    /// or registered for cleanup.
+    /// The native copy is for trusted host code: its access mode is not
+    /// narrowed to the guest's read/write rights.
+    /// A missing slot returns `EBADF`; directories, synthetic TTYs, and files
+    /// without a native descriptor return `ENOTSUP`.
+    @_spi(WASIPlatform) public func duplicateProcessFileDescriptor(at slot: UInt32) throws -> CInt {
+        #if canImport(Darwin)
+            try underlying.fdTable.withLock { table in
+                guard !table.isClosed, let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                guard case .file(let file) = entry, (file as? RegularFileEntry)?.isSyntheticTTY != true,
+                    let descriptor = file.hostFileDescriptor
+                else { throw WASIAbi.Errno.ENOTSUP }
+                return try valueOrErrno { fcntl(descriptor, F_DUPFD_CLOEXEC, 5) }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Install a pipe in two vacant guest slots at or above 3, with read-only
+    /// and write-only access. Darwin lacks atomic close-on-exec pipe creation;
+    /// embedders that fork natively must serialize fork with this operation.
+    @_spi(WASIPlatform) public func createProcessPipe() throws -> (read: Int32, write: Int32) {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    guard underlying.fileSystem is HostFileSystem else { throw WASIAbi.Errno.ENOTSUP }
+                    let reader = try Self.vacantProcessSlot(in: table, minimum: 3)
+                    let writer = try Self.vacantProcessSlot(in: table, minimum: reader + 1)
+                    var endpoints: [CInt] = [-1, -1]
+                    try valueOrErrno { Darwin.pipe(&endpoints) }
+                    defer { for endpoint in endpoints { _ = Darwin.close(endpoint) } }
+                    for endpoint in endpoints { try valueOrErrno { fcntl(endpoint, F_SETFD, FD_CLOEXEC) } }
+                    let readFD = try valueOrErrno { fcntl(endpoints[0], F_DUPFD_CLOEXEC, 5) }
+                    do {
+                        try valueOrErrno { fcntl(endpoints[1], F_SETNOSIGPIPE, 1) }
+                        let writeFD = try valueOrErrno { fcntl(endpoints[1], F_DUPFD_CLOEXEC, 5) }
+                        table[reader] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: readFD), accessMode: .read))
+                        table[writer] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: writeFD), accessMode: .write))
+                    } catch {
+                        _ = Darwin.close(readFD)
+                        throw error
+                    }
+                    return (Int32(reader), Int32(writer))
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Replace `target` atomically with an owned copy of `source`. A live slot
+    /// duplicated onto itself is unchanged. A new target has guest CLOEXEC clear.
+    @_spi(WASIPlatform) public func duplicateProcessDescriptor(_ source: UInt32, to target: UInt32) throws {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                let displaced = try underlying.fdTable.withLock { table -> FdEntry? in
+                    guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
+                    guard target < UInt32(Int32.max) else { throw WASIAbi.Errno.EBADF }
+                    guard source != target else { return nil }
+                    let copy = try Self.copyProcessEntry(original)
+                    let displaced = table[target]
+                    table[target] = copy
+                    return displaced
+                }
+                // dup2 does not report close failures on the replaced descriptor.
+                if let entry = displaced?.asEntry(), !entry.isBorrowed { try? entry.close() }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Duplicate a live guest slot into the lowest vacant slot at or above `minimum`.
+    @_spi(WASIPlatform) public func duplicateProcessDescriptor(_ source: UInt32, minimum: UInt32) throws -> Int32 {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
+                    guard minimum < UInt32(Int32.max) else { throw WASIAbi.Errno.EINVAL }
+                    let target = try Self.vacantProcessSlot(in: table, minimum: minimum)
+                    table[target] = try Self.copyProcessEntry(original)
+                    return Int32(target)
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Query (-1), clear (0), or set (1) the guest CLOEXEC bit. Native flags are unchanged.
+    @_spi(WASIPlatform) public func processDescriptorFlags(_ slot: UInt32, value: Int32) throws -> Int32 {
+        try underlying.fdTable.withLock { table in
+            guard !table.isClosed, table[slot] != nil else { throw WASIAbi.Errno.EBADF }
+            switch value {
+            case -1: return table.closeOnExec.contains(slot) ? 1 : 0
+            case 0: table.closeOnExec.remove(slot)
+            case 1: table.closeOnExec.insert(slot)
+            default: throw WASIAbi.Errno.EINVAL
+            }
+            return 0
+        }
+    }
+
+    #if canImport(Darwin)
+        private static func vacantProcessSlot(in table: FdTable, minimum: UInt32) throws -> UInt32 {
+            var slot = minimum
+            // Int32.max is reserved for the cwd record in process handoff.
+            while slot < UInt32(Int32.max) {
+                if table[slot] == nil { return slot }
+                slot += 1
+            }
+            throw WASIAbi.Errno.EMFILE
+        }
+
+        private static func copyProcessEntry(_ entry: FdEntry) throws -> FdEntry {
+            switch entry {
+            case .file(let file as FdWASIFile) where (file as? RegularFileEntry)?.isSyntheticTTY != true:
+                let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode))
+            case .directory(let directory as DirEntry):
+                let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                // The open directory is duplicated, not its preopen name.
+                return .directory(DirEntry(preopenPath: nil, fd: FileDescriptor(rawValue: fd), confinesPaths: directory.confinesPaths))
+            default: throw WASIAbi.Errno.ENOTSUP
+            }
+        }
+    #endif
+
     /// Borrow one coherent snapshot of every extra slot for synchronous handoff.
     /// Descriptors are valid only during `body`. No table lock is held there.
     /// Cancellation is disabled during `body`; perform only a bounded handoff, not blocking I/O.

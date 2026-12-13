@@ -10,6 +10,8 @@ swift build --build-system native --scratch-path "$out/build" -Xswiftc -I -Xswif
 "$out/build/debug/ProcessDescriptorProbe" "$out/probe.wasm" "$out"
 ```
 
+Run `"$out/build/debug/ProcessDescriptorProbe" --single-descriptor "$out"` to verify that the single-slot API returns an owned close-on-exec duplicate for ordinary stdin and a confined descriptor. It also checks missing slots and verifies that the duplicate survives bridge teardown. Run the same binary with `--descriptor-operations` (no directory argument) to check pipe direction and EPIPE, atomic duplication, lowest-slot selection, and guest close-on-exec in an exact snapshot.
+
 The guest reads successive bytes through two inherited slots, checks that stdin is absent, and opens a file from the original working directory after the directory's pathname has been replaced. The host checks the per-slot close-on-exec flags in the handoff and the shared native offset after execution.
 
 To run the same guest against a pre-change checkout, set `WASMKIT_SOURCE` to that checkout and append `-Xswiftc -DBASELINE` when building. The baseline guest exits 81 because slot 8 is missing.

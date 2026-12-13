@@ -145,8 +145,125 @@ func run(_ bridge: WASIBridgeToHost, module: WasmKit.Module) throws -> UInt32 {
     }
 #endif
 
+#if !BASELINE
+    func probeSingleDescriptor(root: String) throws -> UInt32 {
+        let input = URL(fileURLWithPath: root, isDirectory: true).appendingPathComponent("single-descriptor")
+        try Data("Q".utf8).write(to: input)
+        defer { try? FileManager.default.removeItem(at: input) }
+        let host = open(input.path, O_RDONLY | O_CLOEXEC)
+        try check(host >= 0)
+        defer { _ = close(host) }
+        let directory = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        try check(directory >= 0)
+        defer { _ = close(directory) }
+        for confined in [false, true] {
+            let fileSystem = WASIBridgeToHost.FileSystemOptions.host()
+            let bridge = try WASIBridgeToHost(fileSystem: confined ? fileSystem : fileSystem.withStdio(stdin: host))
+            let slot: UInt32 = confined ? 8 : 0
+            let copy = try bridge.runAndClose { wasi in
+                if confined {
+                    try wasi.installExactProcessDescriptors([
+                        .init(descriptor: host, slot: slot, closeOnExec: false),
+                        .init(descriptor: directory, slot: 10, closeOnExec: false, kind: .directory(preopen: ".")),
+                    ])
+                    try expectUnsupported { _ = try wasi.duplicateProcessFileDescriptor(at: 10) }
+                    try wasi.duplicateProcessDescriptor(10, to: 11)
+                    try wasi.withExactProcessSnapshot { entries, _ in
+                        guard let entry = entries.first(where: { $0.slot == 11 }), case .directory(preopen: nil) = entry.kind else {
+                            throw POSIXError(.EIO)
+                        }
+                    }
+                }
+                do {
+                    let unexpected = try wasi.duplicateProcessFileDescriptor(at: 42)
+                    _ = close(unexpected)
+                    throw POSIXError(.EIO)
+                } catch WASIAbi.Errno.EBADF {}
+                return try wasi.duplicateProcessFileDescriptor(at: slot)
+            }
+            defer { _ = close(copy) }
+            // A duplicate must survive bridge teardown and leave the original open.
+            var byte: UInt8 = 0
+            try check(copy != host && fcntl(copy, F_GETFD) == FD_CLOEXEC)
+            try check(pread(copy, &byte, 1, 0) == 1 && byte == 81)
+            try check(fcntl(host, F_GETFD) == FD_CLOEXEC)
+        }
+        print("single guest descriptor duplicated from ordinary and confined tables")
+        return 0
+    }
+
+    func probeDescriptorOperations() throws -> UInt32 {
+        let bridge = try WASIBridgeToHost(fileSystem: .host())
+        try bridge.runAndClose { wasi in
+            try wasi.installExactProcessDescriptors([])
+            let pair = try wasi.createProcessPipe()
+            let reader = UInt32(pair.read), writer = UInt32(pair.write)
+            try check(reader >= 3 && reader != writer)
+            try check(try wasi.processDescriptorFlags(writer, value: 1) == 0)
+            try wasi.duplicateProcessDescriptor(writer, to: writer)
+            try check(try wasi.processDescriptorFlags(writer, value: -1) == 1)
+            let target: UInt32 = 60
+            try wasi.duplicateProcessDescriptor(writer, to: target)
+            try check(try wasi.processDescriptorFlags(target, value: -1) == 0)
+            try check(try wasi.processDescriptorFlags(target, value: 1) == 0)
+            for source in [UInt32(42), UInt32.max] {
+                do {
+                    try wasi.duplicateProcessDescriptor(source, to: target)
+                    throw POSIXError(.EIO)
+                } catch WASIAbi.Errno.EBADF {}
+            }
+            try check(try wasi.processDescriptorFlags(target, value: -1) == 1)
+            do {
+                try wasi.duplicateProcessDescriptor(writer, to: UInt32(Int32.max))
+                throw POSIXError(.EIO)
+            } catch WASIAbi.Errno.EBADF {}
+            try wasi.duplicateProcessDescriptor(reader, to: target)
+            try check(try wasi.processDescriptorFlags(target, value: -1) == 0)
+            try check(try wasi.duplicateProcessDescriptor(writer, minimum: target) == 61)
+            let readCopy = try wasi.duplicateProcessFileDescriptor(at: target)
+            defer { _ = close(readCopy) }
+            let writeCopy = try wasi.duplicateProcessFileDescriptor(at: 61)
+            defer { _ = close(writeCopy) }
+            try check(fcntl(readCopy, F_GETFL) & O_ACCMODE == O_RDONLY)
+            try check(fcntl(writeCopy, F_GETFL) & O_ACCMODE == O_WRONLY)
+            try check(try wasi.processDescriptorFlags(target, value: 1) == 0)
+            try check(fcntl(readCopy, F_GETFD) == FD_CLOEXEC)
+            var byte: UInt8 = 80
+            try check(write(writeCopy, &byte, 1) == 1)
+            byte = 0
+            try check(read(readCopy, &byte, 1) == 1 && byte == 80)
+            try wasi.withExactProcessSnapshot { entries, cwd in
+                let bySlot = Dictionary(uniqueKeysWithValues: entries.map { ($0.slot, $0) })
+                try check(cwd == nil && bySlot[reader]?.guestAccess == .read && bySlot[writer]?.guestAccess == .write)
+                try check(bySlot[writer]?.closeOnExec == true && bySlot[target]?.closeOnExec == true)
+                try check(bySlot[61]?.closeOnExec == false && bySlot[61]?.guestAccess == .write)
+            }
+        }
+        let broken = try WASIBridgeToHost(fileSystem: .host())
+        let writeCopy = try broken.runAndClose { wasi in
+            let pair = try wasi.createProcessPipe()
+            return try wasi.duplicateProcessFileDescriptor(at: UInt32(pair.write))
+        }
+        defer { _ = close(writeCopy) }
+        // No guest reader survives teardown. The worker must get EPIPE, not SIGPIPE.
+        signal(SIGPIPE, SIG_DFL)
+        var byte: UInt8 = 80
+        try check(write(writeCopy, &byte, 1) == -1 && errno == EPIPE)
+        print("pipe ownership, atomic duplication and guest flags verified")
+        return 0
+    }
+#endif
+
 func probe() throws -> UInt32 {
     let args = CommandLine.arguments
+    #if !BASELINE
+        if args.count == 2 && args[1] == "--descriptor-operations" {
+            return try probeDescriptorOperations()
+        }
+        if args.count == 3 && args[1] == "--single-descriptor" {
+            return try probeSingleDescriptor(root: args[2])
+        }
+    #endif
     #if os(macOS) && !BASELINE
         if args.count == 4 && args[1] == "--writable-stdio" {
             return try probeWritableStdio(wasm: args[2], output: args[3])
