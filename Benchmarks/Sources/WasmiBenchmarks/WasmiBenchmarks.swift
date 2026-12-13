@@ -13,7 +13,10 @@ import WasmKit
 /// Output is CSV on stdout:
 ///
 ///     execute/<name>,<mean_ms>,<min_ms>,<iters>
+///     extra/<name>,<mean_ms>,<min_ms>,<iters>
 ///     coremark,<score>
+///
+/// `extra/*` cases are not part of wasmi-benchmarks; see ``ExtraCase``.
 @main
 struct WasmiBenchmarks {
     static func main() throws {
@@ -37,6 +40,9 @@ struct Options {
     /// Run with fuel metering enabled and an effectively unlimited budget, to measure what
     /// metering costs rather than to bound anything.
     var fuelMetering: Bool = false
+    /// Run with epoch interruption enabled and a deadline that is never reached, to measure what
+    /// the checks cost.
+    var epochInterruption: Bool = false
 
     /// `<repo>/Vendor/wasmi-benchmarks`, derived from this source file's location
     /// (`<repo>/Benchmarks/Sources/WasmiBenchmarks/`).
@@ -60,6 +66,7 @@ struct Options {
           --token              Use token-threaded dispatch instead of direct threading.
           --software-bounds    Use software memory bounds checking.
           --fuel               Enable fuel metering with an unlimited budget.
+          --epoch              Enable epoch interruption with a deadline never reached.
         """
 
     static func parse(_ arguments: [String]) throws -> Options {
@@ -76,6 +83,7 @@ struct Options {
             case "--token": options.threadingModel = .token
             case "--software-bounds": options.memoryBoundsChecking = .software
             case "--fuel": options.fuelMetering = true
+            case "--epoch": options.epochInterruption = true
             case "-h", "--help":
                 print(usage)
                 exit(EXIT_SUCCESS)
@@ -161,6 +169,9 @@ final class Runner {
         for rustCase in rustCases where shouldRun(rustCase.name) {
             try run(rustCase)
         }
+        for extraCase in extraCases where shouldRun(extraCase.name) {
+            try run(extraCase)
+        }
     }
 
     private func shouldRun(_ name: String) -> Bool {
@@ -224,6 +235,10 @@ final class Runner {
         ]
     }
 
+    private var extraCases: [ExtraCase] {
+        [.splitmix64]
+    }
+
     // MARK: Engine and module loading
 
     private func makeStore() -> Store {
@@ -234,7 +249,8 @@ final class Runner {
                 // The deeply recursive cases (fibonacci-rec) need more than the default.
                 stackSize: 8 << 20,
                 memoryBoundsChecking: options.memoryBoundsChecking,
-                fuelMetering: options.fuelMetering
+                fuelMetering: options.fuelMetering,
+                epochInterruption: options.epochInterruption
             ))
         let store = Store(engine: engine)
         if options.fuelMetering {
@@ -294,6 +310,14 @@ final class Runner {
         _ = try instance.exports[function: "teardown"]!([data])
     }
 
+    private func run(_ extraCase: ExtraCase) throws {
+        let store = makeStore()
+        let instance = try parseWasm(bytes: try wat2wasm(extraCase.wat)).instantiate(store: store)
+        let run = instance.exports[function: "run"]!
+        try measure(extraCase.name, group: "extra") { _ = try run([extraCase.input]) }
+        expect(try run([extraCase.input]), [extraCase.expected], "\(extraCase.name).run")
+    }
+
     /// CoreMark reports its own score, so it is run exactly once instead of being timed.
     private func runCoreMark() throws {
         let store = makeStore()
@@ -314,7 +338,7 @@ final class Runner {
 
     /// Criterion-like: warm up for ~1 s, then measure for ~2 s and at least 10
     /// iterations. Reports the mean and the minimum wall time of one `run`.
-    private func measure(_ name: String, _ body: () throws -> Void) rethrows {
+    private func measure(_ name: String, group: String = "execute", _ body: () throws -> Void) rethrows {
         let warmupNanoseconds: UInt64 = 1_000_000_000
         let measureNanoseconds: UInt64 = 2_000_000_000
         let minimumIterations = 10
@@ -337,8 +361,8 @@ final class Runner {
         let meanMilliseconds = Double(elapsed) / Double(iterations) / 1e6
         emit(
             String(
-                format: "execute/%@,%.3f,%.3f,%d",
-                name, meanMilliseconds, Double(minimum) / 1e6, iterations))
+                format: "%@/%@,%.3f,%.3f,%d",
+                group, name, meanMilliseconds, Double(minimum) / 1e6, iterations))
     }
 
     private func emit(_ line: String) {
@@ -350,7 +374,7 @@ final class Runner {
 
     private func writeMemory(_ instance: Instance, at pointer: UInt32, _ bytes: [UInt8]) {
         let memory = instance.exports[memory: "memory"]!
-        memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: bytes.count) { buffer in
+        try! memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: bytes.count) { buffer in
             bytes.withUnsafeBytes { source in
                 buffer.baseAddress!.copyMemory(from: source.baseAddress!, byteCount: source.count)
             }
@@ -359,7 +383,7 @@ final class Runner {
 
     func readMemory(_ instance: Instance, at pointer: UInt32, count: Int) -> [UInt8] {
         let memory = instance.exports[memory: "memory"]!
-        return memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: count) { buffer in
+        return try! memory.withUnsafeMutableBufferPointer(offset: UInt(pointer), count: count) { buffer in
             Array(buffer.bindMemory(to: UInt8.self))
         }
     }

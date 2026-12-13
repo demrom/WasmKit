@@ -423,15 +423,17 @@ extension StoreAllocator {
         )
 
         var functionRefs: Set<InternalFunction> = []
-        let constEvalContext = ConstEvaluationContext(
+        // Table initializers can only read imported globals, a global initializer can also read
+        // the globals defined before it, and element segments can read every global. Both
+        // contexts gain each global as it is allocated.
+        var constEvalContext = ConstEvaluationContext(
             functions: functions,
-            globals: importedGlobals.map { $0.value },
+            globals: importedGlobals,
             onFunctionReferenced: { function in
                 functionRefs.insert(function)
             }
         )
-        // Constant expressions can only read imported globals.
-        let constTypeContext = ConstExpressionTypeContext(
+        var constTypeContext = ConstExpressionTypeContext(
             canonicalizer: canonicalizer, functions: functions, globalTypes: importedGlobalTypes
         )
 
@@ -472,7 +474,10 @@ extension StoreAllocator {
                 let initialValue = try global.initializer.evaluate(
                     context: constEvalContext, expectedType: globalType.valueType
                 )
-                return try allocate(globalType: globalType, initialValue: initialValue)
+                let allocated = try allocate(globalType: globalType, initialValue: initialValue)
+                constEvalContext.globals.append(allocated)
+                constTypeContext.globalTypes.append(globalType)
+                return allocated
             }
         )
 
@@ -602,7 +607,7 @@ extension StoreAllocator {
                 type: engine.internType(type),
                 parameterTypes: type.parameters,
                 resultTypes: type.results,
-                layout: FrameHeaderLayout(type: type),
+                layout: ParameterAreaLayout(type: type),
                 implementation: implementation
             )
         )
@@ -623,7 +628,7 @@ extension StoreAllocator {
         return InternalMemory(unsafe: pointer)
     }
 
-    #if (os(macOS) || os(Linux)) && !$Embedded
+    #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
         /// Allocate a memory entity wrapping an existing shared memory storage.
         ///
         /// Used by `wasi_thread_spawn` to provide the same shared memory as an

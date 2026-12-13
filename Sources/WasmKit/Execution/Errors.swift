@@ -14,6 +14,14 @@ public struct Backtrace: CustomStringConvertible, Sendable {
     /// The symbols in the backtrace.
     public let symbols: [Symbol]
 
+    /// Where the trap was raised, in the innermost frame: just past the head slot of the raising
+    /// instruction, or further into it. The addresses of ``symbols`` are the frames' return
+    /// addresses, in their callers, so none of them lies in the innermost frame.
+    var trapSite: UInt? = nil
+
+    /// The stack pointer of the innermost frame, which locals are read through.
+    var innermostSp: UInt? = nil
+
     /// Textual description of the backtrace.
     public var description: String {
         symbols.enumerated().map { (index, symbol) in
@@ -114,6 +122,8 @@ package enum TrapReason: Error, CustomStringConvertible, Sendable {
     case invalidConversionToInteger
     /// Execution consumed all of the fuel budgeted by ``Store/fuel``
     case outOfFuel
+    /// The engine's epoch reached the deadline set by ``Store/setEpochDeadline(ticksBeyondCurrent:)``
+    case epochDeadlineReached
     /// `call_ref` or `return_call_ref` called a null function reference.
     case nullFunctionReference
     /// `ref.as_non_null` was given a null reference.
@@ -140,6 +150,8 @@ package enum TrapReason: Error, CustomStringConvertible, Sendable {
             return "invalid conversion to integer"
         case .outOfFuel:
             return "out of fuel"
+        case .epochDeadlineReached:
+            return "epoch deadline reached"
         case .nullFunctionReference:
             return "null function reference"
         case .nullReference:

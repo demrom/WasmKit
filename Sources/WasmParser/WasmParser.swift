@@ -162,6 +162,12 @@ public struct WasmFeatureSet: OptionSet, Sendable {
         case exceptionHandling
         /// The WebAssembly typed function references proposal
         case functionReferences
+        /// The WebAssembly multi-memory proposal
+        case multiMemory
+        /// The WebAssembly garbage collection proposal
+        case gc
+        /// The WebAssembly wide arithmetic proposal
+        case wideArithmetic
 
         /// The bit this proposal occupies in a feature set. The values are part
         /// of the stored representation, so they must stay stable.
@@ -175,6 +181,9 @@ public struct WasmFeatureSet: OptionSet, Sendable {
             case .simd: 4
             case .exceptionHandling: 5
             case .functionReferences: 6
+            case .multiMemory: 7
+            case .gc: 8
+            case .wideArithmetic: 9
             }
         }
     }
@@ -206,6 +215,15 @@ public struct WasmFeatureSet: OptionSet, Sendable {
     /// The WebAssembly typed function references proposal
     @_alwaysEmitIntoClient
     public static var functionReferences: WasmFeatureSet { WasmFeatureSet(.functionReferences) }
+    /// The WebAssembly multi-memory proposal
+    @_alwaysEmitIntoClient
+    public static var multiMemory: WasmFeatureSet { WasmFeatureSet(.multiMemory) }
+    /// The WebAssembly garbage collection proposal
+    @_alwaysEmitIntoClient
+    public static var gc: WasmFeatureSet { WasmFeatureSet(.gc) }
+    /// The WebAssembly wide arithmetic proposal
+    @_alwaysEmitIntoClient
+    public static var wideArithmetic: WasmFeatureSet { WasmFeatureSet(.wideArithmetic) }
 
     /// The default feature set
     public static let `default`: WasmFeatureSet = [.referenceTypes, .exceptionHandling]
@@ -353,17 +371,34 @@ extension ByteStream {
     mutating func parseReferenceType(byte: UInt8, features: WasmFeatureSet) throws(WasmParserError) -> ReferenceType? {
         switch byte {
         case 0x63:
-            let heapType = try parseHeapType()
-            // Without typed function references, `0x63` only spells out a
+            let heapType = try parseHeapType(features: features)
+            // Without typed function references or GC, `0x63` only spells out a
             // nullable abstract type such as `funcref`.
-            if case .concrete = heapType, !features.contains(.functionReferences) { return nil }
+            if case .concrete = heapType, !features.contains(.functionReferences), !features.contains(.gc) { return nil }
             return ReferenceType(isNullable: true, heapType: heapType)
         case 0x64:
-            guard features.contains(.functionReferences) else { return nil }
-            return try ReferenceType(isNullable: false, heapType: parseHeapType())
+            if features.contains(.functionReferences) {
+                return try ReferenceType(isNullable: false, heapType: parseHeapType(features: features))
+            }
+            guard features.contains(.gc) else { return nil }
+            let heapType = try parseHeapType(features: features)
+            switch heapType {
+            // As in wasm-tools, a non-nullable func or extern needs typed function references even with GC.
+            case .abstract(.funcRef), .abstract(.externRef): return nil
+            case .abstract(.exnRef) where !features.contains(.exceptionHandling): return nil
+            default: return ReferenceType(isNullable: false, heapType: heapType)
+            }
         case 0x69:
             guard features.contains(.exceptionHandling) else { return nil }
             return .exnRef
+        case 0x74:
+            // `noexn` is part of exception handling, but WasmKit runs none of the bottom heap types
+            // yet, so it also needs the opt-in GC feature, unlike in wasm-tools.
+            guard features.contains(.exceptionHandling), features.contains(.gc) else { return nil }
+            return ReferenceType(isNullable: true, heapType: .abstract(.noExn))
+        case 0x6A...0x6E, 0x71...0x73:
+            guard features.contains(.gc), let heapType = AbstractHeapType(binaryEncoding: byte) else { return nil }
+            return ReferenceType(isNullable: true, heapType: .abstract(heapType))
         case 0x6F: return .externRef
         case 0x70: return .funcRef
         default: return nil  // invalid discriminator
@@ -373,7 +408,7 @@ extension ByteStream {
     /// > Note:
     /// <https://webassembly.github.io/function-references/core/binary/types.html#heap-types>
     @usableFromInline
-    mutating func parseHeapType() throws(WasmParserError) -> HeapType {
+    mutating func parseHeapType(features: WasmFeatureSet) throws(WasmParserError) -> HeapType {
         let b = try peek()
         switch b {
         case 0x69:
@@ -385,13 +420,21 @@ extension ByteStream {
         case 0x70:
             _ = try consumeAny()
             return .funcRef
-        default:
-            let rawIndex = try parseVarSigned33()
-            guard let index = TypeIndex(exactly: rawIndex) else {
-                throw makeError(.invalidFunctionType(rawIndex))
+        case 0x74 where features.contains(.exceptionHandling) && features.contains(.gc),
+            .some(0x6A...0x6E) where features.contains(.gc),
+            .some(0x71...0x73) where features.contains(.gc):
+            if let b, let heapType = AbstractHeapType(binaryEncoding: b) {
+                _ = try consumeAny()
+                return .abstract(heapType)
             }
-            return .concrete(typeIndex: index)
+        default:
+            break
         }
+        let rawIndex = try parseVarSigned33()
+        guard let index = TypeIndex(exactly: rawIndex) else {
+            throw makeError(.invalidFunctionType(rawIndex))
+        }
+        return .concrete(typeIndex: index)
     }
 
     /// > Note:
@@ -408,10 +451,81 @@ extension ByteStream {
         guard opcode == 0x60 else {
             throw makeError(.malformedFunctionType(opcode))
         }
+        return try parseFunctionTypeBody(features: features)
+    }
 
+    @inlinable
+    mutating func parseFunctionTypeBody(features: WasmFeatureSet) throws(WasmParserError) -> FunctionType {
         let parameters = try parseVector { (s) throws(WasmParserError) in try s.parseValueType(features: features) }
         let results = try parseVector { (s) throws(WasmParserError) in try s.parseValueType(features: features) }
         return FunctionType(parameters: parameters, results: results)
+    }
+
+    /// > Note:
+    /// <https://webassembly.github.io/gc/core/binary/types.html#recursive-types>
+    @usableFromInline
+    mutating func parseRecursiveGroup(features: WasmFeatureSet) throws(WasmParserError) -> RecursiveGroup {
+        switch try peek() {
+        case 0x4E:
+            _ = try consumeAny()
+            let types = try parseVector { (s) throws(WasmParserError) in try s.parseSubType(features: features) }
+            return RecursiveGroup(types: types)
+        default:
+            return RecursiveGroup(types: [try parseSubType(features: features)])
+        }
+    }
+
+    @usableFromInline
+    mutating func parseSubType(features: WasmFeatureSet) throws(WasmParserError) -> SubType {
+        switch try peek() {
+        case 0x50, 0x4F:
+            let isFinal = try consumeAny() == 0x4F
+            let supertypes = try parseVector { (s) throws(WasmParserError) -> UInt32 in try s.parseUnsigned() }
+            return SubType(isFinal: isFinal, supertypes: supertypes, body: try parseCompositeType(features: features))
+        default:
+            return SubType(isFinal: true, supertypes: [], body: try parseCompositeType(features: features))
+        }
+    }
+
+    /// > Note:
+    /// <https://webassembly.github.io/gc/core/binary/types.html#composite-types>
+    @usableFromInline
+    mutating func parseCompositeType(features: WasmFeatureSet) throws(WasmParserError) -> CompositeType {
+        let opcode = try consumeAny()
+        guard opcode & 0b10000000 == 0 else {
+            throw makeError(.integerRepresentationTooLong)
+        }
+        switch opcode {
+        case 0x60:
+            return .function(try parseFunctionTypeBody(features: features))
+        case 0x5F:
+            let fields = try parseVector { (s) throws(WasmParserError) in try s.parseFieldType(features: features) }
+            return .structType(StructType(fields: fields))
+        case 0x5E:
+            return .arrayType(ArrayType(element: try parseFieldType(features: features)))
+        default:
+            throw makeError(.malformedCompositeType(opcode))
+        }
+    }
+
+    @usableFromInline
+    mutating func parseFieldType(features: WasmFeatureSet) throws(WasmParserError) -> FieldType {
+        let storage = try parseStorageType(features: features)
+        return FieldType(storage: storage, isMutable: try parseMutability() == .variable)
+    }
+
+    @usableFromInline
+    mutating func parseStorageType(features: WasmFeatureSet) throws(WasmParserError) -> StorageType {
+        switch try peek() {
+        case 0x78:
+            _ = try consumeAny()
+            return .packed(.i8)
+        case 0x77:
+            _ = try consumeAny()
+            return .packed(.i16)
+        default:
+            return .value(try parseValueType(features: features))
+        }
     }
 
     /// > Note:
@@ -553,7 +667,10 @@ extension Parser {
         case 0x40:
             _ = try stream.consumeAny()
             return .empty
-        case 0x7B...0x7F, 0x70, 0x6F, 0x69, 0x63, 0x64:
+        case 0x7B...0x7F, 0x70, 0x6F, 0x69, 0x63, 0x64,
+            0x6A...0x6E where features.contains(.gc),
+            0x71...0x73 where features.contains(.gc),
+            0x74 where features.contains(.exceptionHandling) && features.contains(.gc):
             return try .type(stream.parseValueType(features: features))
         default:
             let rawIndex = try stream.parseVarSigned33()
@@ -568,9 +685,18 @@ extension Parser {
     /// <https://webassembly.github.io/spec/core/binary/instructions.html#memory-instructions>
     @inlinable
     mutating func parseMemarg() throws(WasmParserError) -> MemArg {
-        let align: UInt32 = try parseUnsigned()
+        var flags: UInt32 = try parseUnsigned()
+        var memory: UInt32 = 0
+        // With multi-memory, bit 6 of the flags says a memory index follows them.
+        if features.contains(.multiMemory), flags & 0x40 != 0 {
+            guard flags < 0x80 else {
+                throw makeError(.malformedMemArgFlags(flags))
+            }
+            flags &= ~0x40
+            memory = try parseUnsigned()
+        }
         let offset: UInt64 = try features.contains(.memory64) ? parseUnsigned(UInt64.self) : UInt64(parseUnsigned(UInt32.self))
-        return MemArg(offset: offset, align: align)
+        return MemArg(offset: offset, align: flags, memory: memory)
     }
 }
 
@@ -578,6 +704,10 @@ extension Parser {
 /// <https://webassembly.github.io/spec/core/binary/instructions.html>
 extension Parser: BinaryInstructionDecoder {
     @inlinable mutating func parseMemoryIndex() throws(WasmParserError) -> UInt32 {
+        // Pre-multi-memory, the spec encodes this as a reserved zero byte, not a memory index.
+        if features.contains(.multiMemory) {
+            return try parseUnsigned()
+        }
         let zero = try stream.consumeAny()
         guard zero == 0x00 else {
             throw makeError(.zeroExpected(actual: zero))
@@ -587,6 +717,18 @@ extension Parser: BinaryInstructionDecoder {
 
     @inlinable func throwUnknown(_ opcode: [UInt8]) throws(WasmParserError) -> Never {
         throw makeError(.illegalOpcode(opcode))
+    }
+
+    /// Reports the prefix and the opcode in its shortest encoding, whichever length the binary used.
+    @inlinable func throwUnknown(prefix: UInt8, opcode: UInt32) throws(WasmParserError) -> Never {
+        var bytes = [prefix]
+        var rest = opcode
+        repeat {
+            let byte = UInt8(rest & 0x7F)
+            rest >>= 7
+            bytes.append(rest == 0 ? byte : byte | 0x80)
+        } while rest != 0
+        throw makeError(.illegalOpcode(bytes))
     }
 
     @inlinable func visitUnknown(_ opcode: [UInt8]) throws(WasmParserError) -> Bool {
@@ -698,16 +840,98 @@ extension Parser: BinaryInstructionDecoder {
         return IEEE754.Float64(bitPattern: n)
     }
     @inlinable mutating func visitRefNull() throws(WasmParserError) -> WasmTypes.HeapType {
-        return try stream.parseHeapType()
+        return try stream.parseHeapType(features: features)
     }
     @inlinable mutating func visitBrOnNull() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
     @inlinable mutating func visitBrOnNonNull() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
 
+    @inlinable mutating func visitStructNew() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitStructNewDefault() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitStructGet() throws(WasmParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let fieldIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, fieldIndex)
+    }
+    @inlinable mutating func visitStructGetS() throws(WasmParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let fieldIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, fieldIndex)
+    }
+    @inlinable mutating func visitStructGetU() throws(WasmParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let fieldIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, fieldIndex)
+    }
+    @inlinable mutating func visitStructSet() throws(WasmParserError) -> (typeIndex: UInt32, fieldIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let fieldIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, fieldIndex)
+    }
+    @inlinable mutating func visitArrayNew() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArrayNewDefault() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArrayNewFixed() throws(WasmParserError) -> (typeIndex: UInt32, size: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let size: UInt32 = try parseUnsigned()
+        return (typeIndex, size)
+    }
+    @inlinable mutating func visitArrayGet() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArrayGetS() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArrayGetU() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArraySet() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArrayNewData() throws(WasmParserError) -> (typeIndex: UInt32, dataIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let dataIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, dataIndex)
+    }
+    @inlinable mutating func visitArrayNewElem() throws(WasmParserError) -> (typeIndex: UInt32, elemIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let elemIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, elemIndex)
+    }
+    @inlinable mutating func visitArrayFill() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
+    @inlinable mutating func visitArrayCopy() throws(WasmParserError) -> (destType: UInt32, srcType: UInt32) {
+        let destType: UInt32 = try parseUnsigned()
+        let srcType: UInt32 = try parseUnsigned()
+        return (destType, srcType)
+    }
+    @inlinable mutating func visitArrayInitData() throws(WasmParserError) -> (typeIndex: UInt32, dataIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let dataIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, dataIndex)
+    }
+    @inlinable mutating func visitArrayInitElem() throws(WasmParserError) -> (typeIndex: UInt32, elemIndex: UInt32) {
+        let typeIndex: UInt32 = try parseUnsigned()
+        let elemIndex: UInt32 = try parseUnsigned()
+        return (typeIndex, elemIndex)
+    }
+    @inlinable mutating func visitRefTest(_: Instruction.RefTest) throws(WasmParserError) -> HeapType {
+        try stream.parseHeapType(features: features)
+    }
+    @inlinable mutating func visitRefCast(_: Instruction.RefCast) throws(WasmParserError) -> HeapType {
+        try stream.parseHeapType(features: features)
+    }
+    @inlinable mutating func visitBrOnCast() throws(WasmParserError) -> (relativeDepth: UInt32, castFrom: ReferenceType, castTo: ReferenceType) {
+        try parseBrOnCastImmediates()
+    }
+    @inlinable mutating func visitBrOnCastFail() throws(WasmParserError) -> (relativeDepth: UInt32, castFrom: ReferenceType, castTo: ReferenceType) {
+        try parseBrOnCastImmediates()
+    }
+    @inlinable mutating func parseBrOnCastImmediates() throws(WasmParserError) -> (relativeDepth: UInt32, castFrom: ReferenceType, castTo: ReferenceType) {
+        let flags = try stream.consumeAny()
+        guard flags <= 0b11 else {
+            throw makeError(.invalidCastFlags(flags))
+        }
+        let relativeDepth: UInt32 = try parseUnsigned()
+        let castFrom = ReferenceType(isNullable: flags & 0b01 != 0, heapType: try stream.parseHeapType(features: features))
+        let castTo = ReferenceType(isNullable: flags & 0b10 != 0, heapType: try stream.parseHeapType(features: features))
+        return (relativeDepth, castFrom, castTo)
+    }
+
     @inlinable mutating func visitRefFunc() throws(WasmParserError) -> UInt32 { try parseUnsigned() }
-    @inlinable mutating func visitMemoryInit() throws(WasmParserError) -> UInt32 {
+    @inlinable mutating func visitMemoryInit() throws(WasmParserError) -> (dataIndex: UInt32, memory: UInt32) {
         let dataIndex: DataIndex = try parseUnsigned()
-        _ = try parseMemoryIndex()
-        return dataIndex
+        let memory = try parseMemoryIndex()
+        return (dataIndex, memory)
     }
 
     @inlinable mutating func visitDataDrop() throws(WasmParserError) -> UInt32 {
@@ -715,17 +939,13 @@ extension Parser: BinaryInstructionDecoder {
     }
 
     @inlinable mutating func visitMemoryCopy() throws(WasmParserError) -> (dstMem: UInt32, srcMem: UInt32) {
-        _ = try parseMemoryIndex()
-        _ = try parseMemoryIndex()
-        return (0, 0)
+        let destination = try parseMemoryIndex()
+        let source = try parseMemoryIndex()
+        return (destination, source)
     }
 
     @inlinable mutating func visitMemoryFill() throws(WasmParserError) -> UInt32 {
-        let zero = try stream.consumeAny()
-        guard zero == 0x00 else {
-            throw makeError(.zeroExpected(actual: zero))
-        }
-        return 0
+        try parseMemoryIndex()
     }
 
     @inlinable mutating func visitTableInit() throws(WasmParserError) -> (elemIndex: UInt32, table: UInt32) {
@@ -825,11 +1045,17 @@ extension Parser: BinaryInstructionDecoder {
     @inlinable mutating func claimNextByte() throws(WasmParserError) -> UInt8 {
         return try stream.consumeAny()
     }
+    @inlinable mutating func claimPrefixedOpcode() throws(WasmParserError) -> UInt32 {
+        return try parseUnsigned()
+    }
 
     /// Parse a single binary instruction.
     @inline(__always)
     @inlinable
     mutating func parseInstruction() throws(WasmParserError) -> Instruction {
+        if !features.contains(.gc), let opcode = try stream.peek(), opcode == 0xFB || opcode == 0xD3 {
+            throw makeError(.illegalOpcode([opcode]))
+        }
         return try parseBinaryInstruction(decoder: &self)
     }
 
@@ -869,9 +1095,14 @@ extension Parser {
     /// > Note:
     /// <https://webassembly.github.io/spec/core/binary/modules.html#type-section>
     @inlinable
-    mutating func parseTypeSection() throws(WasmParserError) -> [FunctionType] {
+    mutating func parseTypeSection() throws(WasmParserError) -> [RecursiveGroup] {
         let features = self.features
-        return try parseVector { (s) throws(WasmParserError) in try s.parseFunctionType(features: features) }
+        guard features.contains(.gc) else {
+            return try parseVector { (s) throws(WasmParserError) in
+                RecursiveGroup(types: [SubType(isFinal: true, supertypes: [], body: .function(try s.parseFunctionType(features: features)))])
+            }
+        }
+        return try parseVector { (s) throws(WasmParserError) in try s.parseRecursiveGroup(features: features) }
     }
 
     /// > Note:
@@ -1125,7 +1356,7 @@ extension Parser {
 public enum ParsingPayload {
     case header(version: [UInt8])
     case customSection(CustomSection)
-    case typeSection([FunctionType])
+    case typeSection([RecursiveGroup])
     case importSection([Import])
     case functionSection([TypeIndex])
     case tableSection([Table])
@@ -1331,6 +1562,8 @@ public enum ParsedNames {
     case elements(NameMap)
     /// Subsection 9: Data segment names.
     case dataSegments(NameMap)
+    /// Subsection 11: Tag names.
+    case tags(NameMap)
 }
 
 /// A parser for the name custom section.
@@ -1372,6 +1605,7 @@ public struct NameSectionParser<Source: ByteStreamSource> {
         case 7: return .globals(try parseNameMap(stream: &stream))
         case 8: return .elements(try parseNameMap(stream: &stream))
         case 9: return .dataSegments(try parseNameMap(stream: &stream))
+        case 11: return .tags(try parseNameMap(stream: &stream))
         default:
             _ = try stream.consume(count: Int(size))
             return nil

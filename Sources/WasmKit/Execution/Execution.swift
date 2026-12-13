@@ -14,7 +14,9 @@ struct Execution: ~Copyable {
     /// The error trap thrown during execution.
     /// This property must not be assigned to be non-nil more than once.
     /// - Note: If the trap is set, it must be released manually.
-    private var trap: (error: UnsafeRawPointer, sp: Sp)? = nil
+    /// - Note: Kept out of line, allocated only when a trap is raised: a larger `Execution` keeps
+    ///   Swift from passing it to `invoke` in registers, and every call instruction pays for that.
+    private var trap: UnsafeMutablePointer<(error: UnsafeRawPointer, sp: Sp, pc: Pc)>? = nil
 
     /// The stack of active exception handlers for `try_table` blocks.
     var exceptionHandlers: [ExceptionHandler] = []
@@ -34,14 +36,15 @@ struct Execution: ~Copyable {
         let targetPC: Pc
         /// The register offset where payload values should be written (relative to `sp`).
         let payloadRegBase: VReg
+        /// The number of handlers from the same `try_table` directly below this one,
+        /// which go out of scope together with it when it catches.
+        let siblingsBelow: Int
     }
 
-    #if WasmDebuggingSupport
-        package init(store: StoreRef, stackEnd: UnsafeMutablePointer<StackSlot>) {
-            self.store = store
-            self.stackEnd = stackEnd
-        }
-    #endif
+    package init(store: StoreRef, stackEnd: UnsafeMutablePointer<StackSlot>) {
+        self.store = store
+        self.stackEnd = stackEnd
+    }
 
     /// Executes the given closure with a new execution state associated with
     /// the given ``Store`` instance, running on the given stack.
@@ -92,7 +95,9 @@ struct Execution: ~Copyable {
         }
     }
 
-    static func captureBacktrace(sp: Sp, store: Store) -> Backtrace {
+    /// - Parameter pc: Where the trap was raised: just past the head slot of the trapping instruction,
+    ///   or further into it. `nil` when that is not known.
+    static func captureBacktrace(sp: Sp, pc: Pc? = nil, store: Store) -> Backtrace {
         let callStack = CallStack(sp: sp)
         var symbols: [Backtrace.Symbol] = []
 
@@ -104,11 +109,12 @@ struct Execution: ~Copyable {
             let symbolName = store.nameRegistry.symbolicate(.wasm(function))
             symbols.append(.init(name: symbolName, address: frame.pc))
         }
-        return Backtrace(symbols: symbols)
+        return Backtrace(symbols: symbols, trapSite: pc.map { UInt(bitPattern: $0) }, innermostSp: UInt(bitPattern: sp))
     }
 
-    /// Lays the callee's frame-initialisation image (the locals' default values
-    /// followed by the constant pool) over the new frame's local/constant area.
+    /// Lays the callee's frame-initialisation image (its constants and the
+    /// locals' default values) over the slots right below the new frame's saved
+    /// slots.
     ///
     /// The image is one contiguous buffer built at translation time, so this is a
     /// single copy rather than a `memset` of the locals plus a `memcpy` of the
@@ -117,61 +123,83 @@ struct Execution: ~Copyable {
     /// costs several times the copy itself.
     @inline(__always)
     private func initializeFrame(sp: Sp, iseq: InstructionSequence) {
-        let image = iseq.frameInit
-        guard let src = image.baseAddress else { return }
-        let count = image.count
-        let dst = UnsafeMutableRawPointer(sp).assumingMemoryBound(to: UntypedValue.self)
-        // Straight-line, overlapping head/tail copies. Written out rather than
-        // looped so that no loop remains for the optimizer to turn back into a
-        // `memcpy` call.
-        if count >= 8 {
-            if count > 16 {
-                // `copyMemory` rather than `update(from:count:)`: the latter emits
-                // an overlap check that is dead here (the image lives in the iseq
-                // allocation, never on the VM stack).
-                UnsafeMutableRawPointer(dst).copyMemory(
-                    from: UnsafeRawPointer(src), byteCount: count * MemoryLayout<UntypedValue>.stride
-                )
-                return
-            }
-            Self.copy8(dst, src, 0)
-            Self.copy8(dst, src, count - 8)
-        } else if count >= 4 {
-            Self.copy4(dst, src, 0)
-            Self.copy4(dst, src, count - 4)
-        } else if count >= 2 {
-            Self.copyPair(dst, src, 0)
-            Self.copyPair(dst, src, count - 2)
-        } else if count == 1 {
-            dst[0] = src[0]
+        if iseq.hasSmallFrameInit {
+            initializeSmallFrame(sp: sp, iseq: iseq)
+        } else {
+            // `copyMemory` rather than `update(from:count:)`: the latter emits
+            // an overlap check that is dead here (the image lives in the iseq
+            // allocation, never on the VM stack).
+            let savedSlots = -StackLayout.numberOfSavingSlots * MemoryLayout<UntypedValue>.stride
+            (UnsafeMutableRawPointer(sp) + iseq.frameInitOffset).copyMemory(
+                from: iseq.frameInitAnchor + iseq.frameInitOffset,
+                byteCount: savedSlots &- iseq.frameInitOffset)
         }
     }
 
-    /// Copies two slots as one 16-byte unit, so this lowers to a single vector
+    @inline(__always)
+    private func initializeSmallFrame(sp: Sp, iseq: InstructionSequence) {
+        // The image has the same offsets from its anchor as from `sp`: it starts
+        // at `offset` and ends at the saved slots, `savedSlots`. The head is
+        // copied at the register offset and the tail at constant ones, so no
+        // address has to be computed. See ``InstructionSequence/frameInitAnchor``.
+        let offset = iseq.frameInitOffset
+        let src = iseq.frameInitAnchor
+        let dst = UnsafeMutableRawPointer(sp)
+        let savedSlots = -StackLayout.numberOfSavingSlots * MemoryLayout<UntypedValue>.stride
+        // Straight-line, overlapping head/tail copies. Written out rather than
+        // looped so that no loop remains for the optimizer to turn back into a
+        // `memcpy` call.
+        if offset <= savedSlots - 64 {
+            Self.copy64(dst, src, offset)
+            Self.copy64(dst, src, savedSlots - 64)
+        } else if offset <= savedSlots - 32 {
+            Self.copy32(dst, src, offset)
+            Self.copy32(dst, src, savedSlots - 32)
+        } else if offset <= savedSlots - 16 {
+            Self.copy16(dst, src, offset)
+            Self.copy16(dst, src, savedSlots - 16)
+        } else if offset == savedSlots - 8 {
+            (dst + offset).storeBytes(of: src.load(fromByteOffset: offset, as: UInt64.self), as: UInt64.self)
+        }
+    }
+
+    /// Copies 16 bytes as one unit, so this lowers to a single vector
     /// load/store pair -- `ldr q`/`str q` on arm64, `movups` on x86-64 -- rather
     /// than two scalar ones.
     @inline(__always)
-    private static func copyPair(
-        _ dst: UnsafeMutablePointer<UntypedValue>, _ src: UnsafePointer<UntypedValue>, _ o: Int
-    ) {
-        let bytes = UnsafeRawPointer(src + o).loadUnaligned(as: SIMD2<UInt64>.self)
-        UnsafeMutableRawPointer(dst + o).storeBytes(of: bytes, as: SIMD2<UInt64>.self)
+    private static func copy16(_ dst: UnsafeMutableRawPointer, _ src: UnsafeRawPointer, _ o: Int) {
+        let bytes = src.loadUnaligned(fromByteOffset: o, as: SIMD2<UInt64>.self)
+        dst.storeBytes(of: bytes, toByteOffset: o, as: SIMD2<UInt64>.self)
     }
 
     @inline(__always)
-    private static func copy4(
-        _ dst: UnsafeMutablePointer<UntypedValue>, _ src: UnsafePointer<UntypedValue>, _ o: Int
-    ) {
-        copyPair(dst, src, o)
-        copyPair(dst, src, o + 2)
+    private static func copy32(_ dst: UnsafeMutableRawPointer, _ src: UnsafeRawPointer, _ o: Int) {
+        copy16(dst, src, o)
+        copy16(dst, src, o &+ 16)
     }
 
     @inline(__always)
-    private static func copy8(
-        _ dst: UnsafeMutablePointer<UntypedValue>, _ src: UnsafePointer<UntypedValue>, _ o: Int
-    ) {
-        copy4(dst, src, o)
-        copy4(dst, src, o + 4)
+    private static func copy64(_ dst: UnsafeMutableRawPointer, _ src: UnsafeRawPointer, _ o: Int) {
+        copy32(dst, src, o)
+        copy32(dst, src, o &+ 32)
+    }
+
+    /// Fast path for small internal calls. A failed check leaves the frame
+    /// untouched so the normal handler can perform the large copy or raise a trap.
+    @inline(__always)
+    func pushSmallFrame(
+        iseq: InstructionSequence, function: EntityHandle<WasmFunctionEntity>,
+        sp: Sp, newSp: Sp, returnPC: Pc
+    ) -> Bool {
+        // `compilingCall` only rewrites itself to `internalCall` for a small
+        // frame, so only the stack bound is left to check per call.
+        assert(iseq.hasSmallFrameInit)
+        guard _fastPath(newSp.advanced(by: iseq.maxStackHeight) < stackEnd) else { return false }
+        initializeSmallFrame(sp: newSp, iseq: iseq)
+        newSp.previousSP = sp
+        newSp.setReturnPC(returnPC, needsMemoryRestore: false)
+        newSp.currentFunction = function
+        return true
     }
 
     /// Pushes a new call frame to the VM stack.
@@ -183,15 +211,9 @@ struct Execution: ~Copyable {
     func pushFrame(
         iseq: InstructionSequence,
         function: EntityHandle<WasmFunctionEntity>,
-        sp: Sp, returnPC: Pc,
-        spAddend: VReg,
+        sp: Sp, newSp: Sp, returnPC: Pc,
         needsMemoryRestoreOnReturn: Bool
     ) throws -> Sp {
-        // `spAddend` is a pre-shifted byte offset, so this is a plain byte add
-        // rather than a shifted one.
-        let newSp = UnsafeMutableRawPointer(sp)
-            .advanced(by: Int(spAddend.byteOffset))
-            .assumingMemoryBound(to: StackSlot.self)
         try checkStackBoundary(newSp.advanced(by: iseq.maxStackHeight))
         initializeFrame(sp: newSp, iseq: iseq)
         newSp.previousSP = sp
@@ -263,6 +285,12 @@ typealias Sp = UnsafeMutablePointer<StackSlot>
 typealias Pc = UnsafeMutablePointer<CodeSlot>
 
 extension Sp {
+    /// The stack pointer `reg` addresses from this one.
+    @inline(__always)
+    func advanced<R: ShiftedVReg>(by reg: R) -> Sp {
+        UnsafeMutableRawPointer(self).advanced(by: Int(reg.value)).assumingMemoryBound(to: StackSlot.self)
+    }
+
     subscript<R: FixedWidthInteger>(_ index: R) -> UntypedValue {
         get {
             return UntypedValue(storage: self[Int(index)])
@@ -458,19 +486,7 @@ private func runRoot(
     type: FunctionType,
     arguments: [Value]
 ) throws -> [Value] {
-    // Advance the stack pointer to be able to reference negative indices
-    // for saving slots.
-    let sp = sp.advanced(by: FrameHeaderLayout.numberOfSavingSlots)
-    // Mark root stack pointer and current function as nil.
-    sp.previousSP = nil
-    sp.currentFunction = nil
-    let layout = FrameHeaderLayout(type: type)
-    try FrameHeaderLayout.checkFitsVRegRange(layout.size)
-    for (index, argument) in arguments.enumerated() {
-        let reg = VReg(slotIndex: layout.size) + layout.paramReg(index)
-        sp.storeValue(argument, at: reg, type: type.parameters[index])
-    }
-
+    let sp = try Execution.layOutRootFrame(at: sp, type: type, arguments: arguments)
     try withUnsafeTemporaryAllocation(of: CodeSlot.self, capacity: 2) { rootISeq in
         rootISeq[0] = Instruction.endOfExecution(.init()).headSlot(
             threadingModel: store.value.engine.configuration.threadingModel
@@ -482,21 +498,7 @@ private func runRoot(
             type: type
         )
     }
-    return type.results.enumerated().map { (i, resultType) in
-        let reg = VReg(slotIndex: layout.size) + layout.returnReg(i)
-        return sp.loadValue(at: reg, type: resultType)
-    }
-}
-
-func executeWasm(
-    store: Store,
-    function handle: InternalFunction,
-    type: FunctionType,
-    arguments: [Value]
-) throws -> [Value] {
-    var stack = ExecutionStack(engine: store.engine)
-    return try executeWasm(
-        store: store, function: handle, type: type, arguments: arguments, stack: &stack)
+    return Execution.readRootResults(sp: sp, type: type)
 }
 
 /// As above, on a stack the caller owns and can use again.
@@ -507,6 +509,11 @@ func executeWasm(
     arguments: [Value],
     stack executionStack: inout ExecutionStack
 ) throws -> [Value] {
+    // A plain call cannot be suspended, even inside a resumable call: the host function that
+    // made it would have to be suspended with it.
+    let wasSuspendable = store.isSuspendable
+    store.isSuspendable = false
+    defer { store.isSuspendable = wasSuspendable }
     // NOTE: `store` variable must not outlive this function
     let store = StoreRef(store)
     return try Execution.with(store: store, stack: &executionStack) { (stack, sp) in
@@ -515,51 +522,62 @@ func executeWasm(
 }
 
 extension Execution {
-    #if WasmDebuggingSupport
+    /// Lays out the root frame of a call to a function of `type` at `base`, the start of a stack,
+    /// and returns the frame's stack pointer.
+    ///
+    /// The root frame has no function and no caller. Its parameter area, where the callee reads
+    /// its arguments from and writes its results to, starts at the returned pointer.
+    static func layOutRootFrame(at base: Sp, type: FunctionType, arguments: [Value]) throws -> Sp {
+        // Advance the stack pointer to be able to reference negative indices
+        // for saving slots.
+        let sp = base.advanced(by: StackLayout.numberOfSavingSlots)
+        // Mark root stack pointer, current function and return PC as nil. A stack walk stops at
+        // the frame without a return PC, and the slot otherwise holds whatever an earlier user of
+        // the stack memory left there.
+        sp.previousSP = nil
+        sp.currentFunction = nil
+        sp.returnPC = nil
+        let layout = ParameterAreaLayout(type: type)
+        try ParameterAreaLayout.checkFitsVRegRange(layout.size)
+        for (index, argument) in arguments.enumerated() {
+            sp.storeValue(argument, at: layout.paramReg(index), type: type.parameters[index])
+        }
+        return sp
+    }
 
-        /// Counterpart to the free `executeWasm` function but implemented as a method of `Execution`,
-        /// Useful for representation of debugger state that needs to own `Execution`'s memory.
-        mutating func executeWasm(
-            threadingModel: EngineConfiguration.ThreadingModel,
-            function handle: InternalFunction,
-            type: FunctionType,
-            arguments: [Value],
-            sp: Sp,
-            pc: Pc
-        ) throws -> [Value] {
-            // Advance the stack pointer to be able to reference negative indices
-            // for saving slots.
-            let sp = sp.advanced(by: FrameHeaderLayout.numberOfSavingSlots)
-            // Mark root stack pointer and current function as nil.
-            sp.previousSP = nil
-            sp.currentFunction = nil
-            let layout = FrameHeaderLayout(type: type)
-            try FrameHeaderLayout.checkFitsVRegRange(layout.size)
-            for (index, argument) in arguments.enumerated() {
-                let reg = VReg(slotIndex: layout.size) + layout.paramReg(index)
-                sp.storeValue(argument, at: reg, type: type.parameters[index])
-            }
+    /// The code a root frame returns to: a lone `endOfExecution`, in memory of its own so that a
+    /// frame can keep its address for as long as this lives.
+    ///
+    /// For an execution that outlives the call that starts it, such as a suspended
+    /// ``ResumableCall`` or a debugger stopped at a breakpoint. A plain call puts this code in a
+    /// temporary allocation instead.
+    struct RootCode: ~Copyable {
+        /// The head slot of the `endOfExecution`.
+        let pc: Pc
 
-            try self.execute(
-                sp: sp,
-                pc: pc,
-                handle: handle,
-                type: type
-            )
-
-            return type.results.enumerated().map { (i, resultType) in
-                let reg = VReg(slotIndex: layout.size) + layout.returnReg(i)
-                return sp.loadValue(at: reg, type: resultType)
-            }
+        init(threadingModel: EngineConfiguration.ThreadingModel) {
+            pc = .allocate(capacity: 1)
+            pc.initialize(to: Instruction.endOfExecution(.init()).headSlot(threadingModel: threadingModel))
         }
 
-    #endif
+        deinit {
+            pc.deallocate()
+        }
+    }
+
+    /// Reads the results a call of `type` left in the root frame at `sp`.
+    static func readRootResults(sp: Sp, type: FunctionType) -> [Value] {
+        let layout = ParameterAreaLayout(type: type)
+        return type.results.enumerated().map { (i, resultType) in
+            sp.loadValue(at: layout.resultReg(i), type: resultType)
+        }
+    }
 
     /// A namespace for the "current memory" (Md and Ms) management.
     enum CurrentMemory {
         /// Assigns the current memory to the given internal memory.
         @inline(__always)
-        private static func assign(md: inout Md, ms: inout Ms, memory: InternalMemory) {
+        static func assign(md: inout Md, ms: inout Ms, memory: InternalMemory) {
             memory.withValue { assign(md: &md, ms: &ms, memory: &$0) }
         }
 
@@ -573,6 +591,15 @@ extension Execution {
             // the committed size (the tight software bound).
             ms = UInt(bitPattern: memory.boundsCheckLimit)
             wasmkit_trap_guard_set_current_memory(md, memory.trapGuardReservationSize)
+        }
+
+        /// Assigns the current memory without moving the trap guard, for a memory
+        /// that is not shared: only a shared memory's bounds check relies on faults,
+        /// and the others are checked exactly (see `Execution.selectMemory`).
+        @inline(__always)
+        static func assignKeepingTrapGuard(md: inout Md, ms: inout Ms, memory: inout MemoryEntity) {
+            md = memory.baseAddress
+            ms = UInt(bitPattern: memory.boundsCheckLimit)
         }
 
         /// Assigns the current memory to nil.
@@ -631,7 +658,7 @@ extension Execution {
         (pc, sp) = try invoke(
             function: handle,
             callerInstance: nil,
-            spAddend: VReg(slotIndex: FrameHeaderLayout.size(of: type)),
+            arguments: .zero,
             sp: sp, pc: pc, md: &md, ms: &ms
         )
         do {
@@ -639,7 +666,30 @@ extension Execution {
             case .direct:
                 try runDirectThreaded(sp: sp, pc: pc, md: md, ms: ms)
             case .token:
-                try runTokenThreaded(sp: &sp, pc: &pc, md: &md, ms: &ms)
+                try startTokenThreaded(sp: sp, pc: pc, md: md, ms: ms)
+            }
+        } catch is EndOfExecution {
+            return
+        }
+    }
+
+    /// Continues a suspended execution from the head slot `pc` in the frame `sp`, until the root
+    /// frame's `endOfExecution`.
+    mutating func resume(sp: Sp, pc: Pc) throws {
+        var md: Md = nil
+        var ms: Ms = 0
+        // The memory may have grown, and moved, while the execution was suspended.
+        if let instance = sp.currentInstance {
+            CurrentMemory.mayUpdateCurrentInstance(instance: instance, md: &md, ms: &ms)
+        } else {
+            CurrentMemory.assignNil(md: &md, ms: &ms)
+        }
+        do {
+            switch self.store.value.engine.configuration.threadingModel {
+            case .direct:
+                try runDirectThreaded(sp: sp, pc: pc, md: md, ms: ms)
+            case .token:
+                try startTokenThreaded(sp: sp, pc: pc, md: md, ms: ms)
             }
         } catch is EndOfExecution {
             return
@@ -688,7 +738,11 @@ extension Execution {
                                 return wasmkit_trap_guard_run(wasmkit_direct_threaded_trap_guard_entry, &context)
                             }()
                             if trapped {
-                                throw Trap(.memoryOutOfBounds).withBacktrace(Self.captureBacktrace(sp: sp, store: storeValue))
+                                var backtrace = Self.captureBacktrace(sp: sp, store: storeValue)
+                                // The faulting handler ran on its own copy of `sp`, so this one may be
+                                // an outer frame's; reading locals through it would answer for the wrong frame.
+                                backtrace.innermostSp = nil
+                                throw Trap(.memoryOutOfBounds).withBacktrace(backtrace)
                             }
                         } else {
                             wasmkit_tc_start(handler, sp, pc, md, ms, execution)
@@ -697,7 +751,7 @@ extension Execution {
                         wasmkit_tc_start(handler, sp, pc, md, ms, execution)
                     #endif
                 }
-                guard let (rawError, trappingSp) = self.trap else { return }
+                guard let (rawError, trappingSp, trappingPc) = self.trap?.pointee else { return }
                 let error = unsafeBitCast(rawError, to: Error.self)
                 // Manually release the error object because the trap is caught in C and
                 // held as a raw pointer.
@@ -715,12 +769,23 @@ extension Execution {
                     throw error
                 }
                 // Attach backtrace if the thrown error is a trap
-                throw trap.withBacktrace(Self.captureBacktrace(sp: trappingSp, store: store.value))
+                throw trap.withBacktrace(Self.captureBacktrace(sp: trappingSp, pc: trappingPc, store: store.value))
             }
         #endif
     }
 
-    /// Starts the main execution loop using the token threading model.
+    /// Starts the main execution loop using the token threading model, out of line so that every
+    /// caller shares one copy of the loop.
+    @inline(never)
+    mutating func startTokenThreaded(sp: Sp, pc: Pc, md: Md, ms: Ms) throws {
+        var sp = sp
+        var pc = pc
+        var md = md
+        var ms = ms
+        try runTokenThreaded(sp: &sp, pc: &pc, md: &md, ms: &ms)
+    }
+
+    /// The main execution loop using the token threading model.
     /// Be careful when modifying this function as it is performance-critical.
     @inline(__always)
     mutating func runTokenThreaded(sp: inout Sp, pc: inout Pc, md: inout Md, ms: inout Ms) throws {
@@ -738,30 +803,67 @@ extension Execution {
                     opcode = try doExecute(opcode, sp: &sp, pc: &pc, md: &md, ms: &ms)
                 }
             } catch let exception as WasmKitException {
-                if handleException(exception, sp: &sp, pc: &pc, md: &md, ms: &ms) {
-                    opcode = pc.read(OpcodeID.self)
-                    continue
+                // Through copies: taking the address of `sp` or `pc` anywhere in this loop would keep
+                // them in memory, and every instruction would store and reload them.
+                var handlerSp = sp
+                var handlerPc = pc
+                guard handleException(exception, sp: &handlerSp, pc: &handlerPc, md: &md, ms: &ms) else {
+                    throw exception
                 }
-                throw exception
+                opcode = handlerPc.read(OpcodeID.self)
+                sp = handlerSp
+                pc = handlerPc
             } catch let trap as Trap {
-                throw trap.withBacktrace(Self.captureBacktrace(sp: sp, store: store.value))
+                throw trap.withBacktrace(Self.captureBacktrace(sp: sp, pc: pc, store: store.value))
             }
         }
     }
+
+    #if WasmDebuggingSupport
+        /// Runs one instruction the way one turn of ``runTokenThreaded(sp:pc:md:ms:)`` does, under
+        /// either threading model: `head` is its head slot and `pc` points just past it. Returns the
+        /// next instruction's head slot, leaving `pc` just past where that was read.
+        ///
+        /// Every handler body is the same Swift function under both threading models, so running one
+        /// through ``doExecute(_:sp:pc:md:ms:)`` takes no knowledge of what the instruction does.
+        /// The next head slot usually sits right before `pc`, but not always: a `_return` that
+        /// crosses an instance boundary hands over to `returnCrossInstance` without moving `pc`.
+        mutating func stepInstruction(
+            head: CodeSlot, threadingModel: EngineConfiguration.ThreadingModel,
+            sp: inout Sp, pc: inout Pc, md: inout Md, ms: inout Ms
+        ) throws -> CodeSlot {
+            let opcode = Instruction.opcode(ofHeadSlot: head, threadingModel: threadingModel)
+            do {
+                return try doExecute(opcode, sp: &sp, pc: &pc, md: &md, ms: &ms)
+            } catch let exception as WasmKitException {
+                // A matching handler leaves `pc` at the head slot it resumes from.
+                guard handleException(exception, sp: &sp, pc: &pc, md: &md, ms: &ms) else { throw exception }
+                return pc.read(CodeSlot.self)
+            } catch let trap as Trap {
+                throw trap.withBacktrace(Self.captureBacktrace(sp: sp, pc: pc, store: store.value))
+            }
+        }
+    #endif
 
     /// Sets the error trap thrown during execution.
     ///
     /// - Note: This function is called by C instruction handlers at most once.
     /// It's used only when direct threading is enabled.
-    /// - Parameter trap: The error trap thrown during execution.
+    /// - Parameters:
+    ///   - rawError: The error trap thrown during execution.
+    ///   - sp: The stack pointer of the frame that raised it.
+    ///   - pc: Where it was raised, just past the head slot of the raising instruction or further in.
     @_silgen_name("wasmkit_execution_state_set_error")
-    mutating func setError(_ rawError: UnsafeRawPointer, sp: Sp) {
+    mutating func setError(_ rawError: UnsafeRawPointer, sp: Sp, pc: Pc) {
         precondition(self.trap == nil)
-        self.trap = (rawError, sp)
+        let trap = UnsafeMutablePointer<(error: UnsafeRawPointer, sp: Sp, pc: Pc)>.allocate(capacity: 1)
+        trap.initialize(to: (rawError, sp, pc))
+        self.trap = trap
     }
 
-    /// Used by the debugger to resume execution after breakpoints.
+    /// Clears the error trap once it has been read.
     mutating func resetError() {
+        self.trap?.deallocate()
         self.trap = nil
     }
 
@@ -770,66 +872,200 @@ extension Execution {
         guard sp < stackEnd else { throw Trap(.callStackExhausted) }
     }
 
+    /// Calls `function` whose parameter area starts at `arguments`.
+    ///
+    /// Used where the callee is not known until now, so neither is where its
+    /// `sp` goes: indirect calls and the root frame.
+    ///
     /// Returns the new program counter and stack pointer.
     @inline(never)
     func invoke(
         function: InternalFunction,
         callerInstance: InternalInstance?,
-        spAddend: VReg,
+        arguments: VReg,
         sp: Sp, pc: Pc, md: inout Md, ms: inout Ms
     ) throws -> (Pc, Sp) {
         if function.isWasm {
+            let callee = function.wasm
+            let iseq = try callee.ensureCompiled(store: store)
             return try invokeWasmFunction(
-                function: function.wasm, callerInstance: callerInstance,
-                spAddend: spAddend, sp: sp, pc: pc, md: &md, ms: &ms
+                function: callee, iseq: iseq, callerInstance: callerInstance,
+                sp: sp, newSp: sp.advanced(by: arguments).advanced(by: iseq.entryOffset),
+                pc: pc, md: &md, ms: &ms
             )
         } else {
-            try invokeHostFunction(function: function.host, sp: sp, spAddend: spAddend)
-            // A host function may re-enter the guest and grow the caller's
-            // default memory. A malloc-backed memory moves when it grows, so the
-            // cached base and bound would otherwise be left dangling.
-            if let instance = sp.currentInstance {
-                CurrentMemory.mayUpdateCurrentInstance(instance: instance, md: &md, ms: &ms)
-            }
-            return (pc, sp)
+            return try invokeHostFunction(
+                function: function.host, parameterArea: sp.advanced(by: arguments),
+                sp: sp, pc: pc, md: &md, ms: &ms
+            )
         }
     }
 
+    /// Calls `function`, whose `sp` is at `spAddend` if it is a Wasm function
+    /// and whose parameter area starts at `arguments`.
+    ///
+    /// Returns the new program counter and stack pointer.
+    @inline(never)
+    func invoke(
+        function: InternalFunction,
+        callerInstance: InternalInstance?,
+        arguments: VReg, spAddend: LVReg,
+        sp: Sp, pc: Pc, md: inout Md, ms: inout Ms
+    ) throws -> (Pc, Sp) {
+        if function.isWasm {
+            let callee = function.wasm
+            return try invokeWasmFunction(
+                function: callee, iseq: callee.ensureCompiled(store: store), callerInstance: callerInstance,
+                sp: sp, newSp: sp.advanced(by: spAddend),
+                pc: pc, md: &md, ms: &ms
+            )
+        } else {
+            return try invokeHostFunction(
+                function: function.host, parameterArea: sp.advanced(by: arguments),
+                sp: sp, pc: pc, md: &md, ms: &ms
+            )
+        }
+    }
+
+    @inline(__always)
+    private func invokeHostFunction(
+        function: EntityHandle<HostFunctionEntity>, parameterArea: Sp,
+        sp: Sp, pc: Pc, md: inout Md, ms: inout Ms
+    ) throws -> (Pc, Sp) {
+        try invokeHostFunction(function: function, sp: sp, parameterArea: parameterArea)
+        // A host function may re-enter the guest and grow the caller's
+        // default memory. A malloc-backed memory moves when it grows, so the
+        // cached base and bound would otherwise be left dangling.
+        if let instance = sp.currentInstance {
+            CurrentMemory.mayUpdateCurrentInstance(instance: instance, md: &md, ms: &ms)
+        }
+        return (pc, sp)
+    }
+
+    /// Calls `function` in place of the current frame.
+    ///
+    /// The callee's parameter area starts where the current frame's does, at
+    /// `frameBase`. The arguments are moved there from `arguments`, and the
+    /// callee's `sp` is placed past its own parameter area and locals, with the
+    /// saved slots moved along. See `Documentation/StackLayout.md`.
     @inline(never)
     func tailInvoke(
         function: InternalFunction,
         callerInstance: InternalInstance?,
+        arguments: VReg,
+        frameBase: LVReg,
         sp: Sp, pc: Pc, md: inout Md, ms: inout Ms
     ) throws -> (Pc, Sp) {
+        let parameterArea = sp.advanced(by: frameBase)
+        let argumentSlots = sp.advanced(by: arguments)
         if function.isWasm {
             return try tailInvokeWasmFunction(
                 function: function.wasm, callerInstance: callerInstance,
+                parameterArea: parameterArea, argumentSlots: argumentSlots,
                 sp: sp, md: &md, ms: &ms
             )
         } else {
-            try invokeHostFunction(function: function.host, sp: sp, spAddend: .zero)
-            if let instance = sp.currentInstance {
+            let host = function.host
+            let layout = host.layout
+            try ParameterAreaLayout.checkFitsVRegRange(layout.size)
+            let newSp = parameterArea.advanced(by: layout.size + StackLayout.numberOfSavingSlots)
+            try checkStackBoundary(newSp)
+            let saved = SavedSlots(of: sp)
+            Self.moveArguments(from: argumentSlots, to: parameterArea, slotCount: layout.parameterSlotCount)
+            saved.store(below: newSp)
+            do {
+                try invokeHostFunction(function: host, sp: newSp, parameterArea: parameterArea)
+            } catch let trap as Trap {
+                // The dispatch loop still holds this frame's `sp` and builds the trap's backtrace
+                // from it, but the moved arguments may cover the frame's saved slots. A trap ends
+                // the call, so nothing reads the arguments again and the slots can be put back.
+                // Other errors build no backtrace from here and leave the moved frame as it is.
+                saved.store(below: sp)
+                throw trap
+            }
+            if let instance = newSp.currentInstance {
                 CurrentMemory.mayUpdateCurrentInstance(instance: instance, md: &md, ms: &ms)
             }
-            return (pc, sp)
+            // The next instruction returns from the new frame.
+            return (pc, newSp)
         }
     }
 
-    /// Executes the given wasm function while overwriting the current frame.
-    ///
-    /// Precondition: The frame header must be already resized to be compatible
-    /// with the callee's frame header layout.
+    /// The three saved slots of a frame, held while a tail call moves the frame.
+    private struct SavedSlots {
+        let function: StackSlot
+        let returnPC: StackSlot
+        let sp: StackSlot
+
+        init(of sp: Sp) {
+            self.function = sp[-3]
+            self.returnPC = sp[-2]
+            self.sp = sp[-1]
+        }
+
+        func store(below sp: Sp) {
+            sp[-3] = function
+            sp[-2] = returnPC
+            sp[-1] = self.sp
+        }
+    }
+
+    /// Moves the arguments of a tail call to the start of the parameter area.
+    @inline(__always)
+    private static func moveArguments(from argumentSlots: Sp, to parameterArea: Sp, slotCount: Int) {
+        // The arguments are always above the parameter area, so a forward copy
+        // is safe even where the two overlap. There are usually only a few:
+        // copy up to four straight-line, each read before the write that may
+        // land on it, and loop only past that.
+        switch slotCount {
+        case 0:
+            return
+        case 1:
+            parameterArea[0] = argumentSlots[0]
+        case 2:
+            let (a0, a1) = (argumentSlots[0], argumentSlots[1])
+            parameterArea[0] = a0
+            parameterArea[1] = a1
+        case 3:
+            let (a0, a1, a2) = (argumentSlots[0], argumentSlots[1], argumentSlots[2])
+            parameterArea[0] = a0
+            parameterArea[1] = a1
+            parameterArea[2] = a2
+        default:
+            var i = 0
+            while i < slotCount {
+                parameterArea[i] = argumentSlots[i]
+                i &+= 1
+            }
+        }
+    }
+
+    /// Executes the given wasm function in place of the current frame.
     @inline(__always)
     private func tailInvokeWasmFunction(
         function: EntityHandle<WasmFunctionEntity>,
         callerInstance: InternalInstance?,
+        parameterArea: Sp, argumentSlots: Sp,
         sp: Sp, md: inout Md, ms: inout Ms
     ) throws -> (Pc, Sp) {
         let iseq = try function.ensureCompiled(store: store)
-        try checkStackBoundary(sp.advanced(by: iseq.maxStackHeight))
-        sp.currentFunction = function
-
-        initializeFrame(sp: sp, iseq: iseq)
+        let newSp = parameterArea.advanced(by: iseq.entryOffset)
+        try checkStackBoundary(newSp.advanced(by: iseq.maxStackHeight))
+        if newSp == sp {
+            // The callee's frame has the same shape, e.g. a function calling
+            // itself: the arguments and the frame-initialization image end below
+            // the saved slots, which stay where they are.
+            Self.moveArguments(from: argumentSlots, to: parameterArea, slotCount: iseq.parameterSlotCount)
+            initializeFrame(sp: newSp, iseq: iseq)
+        } else {
+            // Read the saved slots before anything moves: the arguments and the
+            // frame-initialization image may both land on them.
+            let saved = SavedSlots(of: sp)
+            Self.moveArguments(from: argumentSlots, to: parameterArea, slotCount: iseq.parameterSlotCount)
+            initializeFrame(sp: newSp, iseq: iseq)
+            saved.store(below: newSp)
+        }
+        newSp.currentFunction = function
 
         let calleeInstance = function.instance
         if calleeInstance != callerInstance {
@@ -838,30 +1074,28 @@ extension Execution {
             // no longer holds: force the restore on return. Leaving the flag
             // alone when the instance does not change keeps a chain of
             // intra-module tail calls on the fast return path.
-            sp.rawReturnPC |= Sp.returnPCNeedsMemoryRestore
+            newSp.rawReturnPC |= Sp.returnPCNeedsMemoryRestore
             Execution.CurrentMemory.mayUpdateCurrentInstance(instance: calleeInstance, md: &md, ms: &ms)
         }
-        return (iseq.baseAddress, sp)
+        return (iseq.baseAddress, newSp)
     }
 
-    /// Executes the given WebAssembly function.
+    /// Executes the given WebAssembly function with its `sp` at `newSp`.
     @inline(__always)
     private func invokeWasmFunction(
         function: EntityHandle<WasmFunctionEntity>,
+        iseq: InstructionSequence,
         callerInstance: InternalInstance?,
-        spAddend: VReg,
-        sp: Sp, pc: Pc, md: inout Md, ms: inout Ms
+        sp: Sp, newSp: Sp, pc: Pc, md: inout Md, ms: inout Ms
     ) throws -> (Pc, Sp) {
-        let iseq = try function.ensureCompiled(store: store)
-
         let calleeInstance = function.instance
         let switchesInstance = calleeInstance != callerInstance
         let newSp = try pushFrame(
             iseq: iseq,
             function: function,
             sp: sp,
+            newSp: newSp,
             returnPC: pc,
-            spAddend: spAddend,
             needsMemoryRestoreOnReturn: switchesInstance
         )
         if switchesInstance {
@@ -876,14 +1110,14 @@ extension Execution {
     /// stack pointer nor the program counter.
     @inline(never)
     private func invokeHostFunction(
-        function: EntityHandle<HostFunctionEntity>, sp: Sp, spAddend: VReg
+        function: EntityHandle<HostFunctionEntity>, sp: Sp, parameterArea: Sp
     ) throws {
         let parameterTypes = function.parameterTypes
         let resultTypes = function.resultTypes
         let layout = function.layout
-        // A Wasm function's frame header is checked when the function is
-        // translated; a host function is never translated, so check it here.
-        try FrameHeaderLayout.checkFitsVRegRange(layout.size)
+        // A Wasm function's frame is checked when the function is translated; a
+        // host function is never translated, so check its parameter area here.
+        try ParameterAreaLayout.checkFitsVRegRange(layout.size)
         // Built at exact capacity rather than through `enumerated().map`.
         // That map has no count to reserve from -- `EnumeratedSequence` is a
         // Sequence, not a Collection -- so it grew the array by appending and
@@ -906,8 +1140,8 @@ extension Execution {
             for index in 0..<parameterTypes.count {
                 parameters.initializeElement(
                     at: index,
-                    to: sp.loadValue(
-                        at: spAddend + layout.paramReg(index), type: parameterTypes[index]))
+                    to: parameterArea.loadValue(
+                        at: layout.paramReg(index), type: parameterTypes[index]))
             }
             defer { parameters.deinitialize() }
 
@@ -926,8 +1160,8 @@ extension Execution {
                 defer { results.deinitialize() }
                 try implementation(caller, UnsafeBufferPointer(parameters), results)
                 for index in 0..<resultTypes.count {
-                    sp.storeValue(
-                        results[index], at: spAddend + layout.returnReg(index),
+                    parameterArea.storeValue(
+                        results[index], at: layout.resultReg(index),
                         type: resultTypes[index])
                 }
             }

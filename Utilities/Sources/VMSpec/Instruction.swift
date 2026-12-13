@@ -89,9 +89,6 @@ extension VMGen {
         ///
         /// The identity must describe the *raw* slot-to-slot behaviour of the handler,
         /// so it has to be derived from the same fields that generate the body.
-        /// Control instructions must never share an identity: the debugger maps a
-        /// direct-threaded head slot back to an opcode ID, which requires handlers of
-        /// control instructions to be distinct.
         var handlerIdentity: String? = nil
 
         /// Whether the handler body can return the head slot of a trap pseudo-instruction
@@ -109,6 +106,11 @@ extension VMGen {
         /// generator gives each one a constant-foldable head-slot accessor so that a
         /// handler's cold path can reach it without materialising an `Instruction`.
         var isTrapPseudoInstruction: Bool = false
+
+        /// Whether the handler is given `pc`, just past its immediate, without being able to
+        /// move it. For a handler that can suspend a resumable call, which resumes at the
+        /// handler's head slot.
+        var receivesPc: Bool = false
 
         /// How this instruction's handler uses the integer accumulator.
         ///
@@ -189,6 +191,7 @@ extension VMGen {
             isControl: Bool = false,
             mayThrow: Bool = false, mayUpdateFrame: Bool = false,
             useCurrentMemory: RegisterUse = .none,
+            receivesPc: Bool = false,
             layout: (inout ImmediateLayout) -> Void
         ) {
             let immediateName = pascalCase(camelCase: name) + "Operand"
@@ -202,6 +205,7 @@ extension VMGen {
                 immediate: Immediate(type: "Instruction." + immediateName),
                 immediateLayout: building
             )
+            self.receivesPc = receivesPc
         }
 
         init(
@@ -232,7 +236,7 @@ extension VMGen {
             } else {
                 vregs += [(.sp, false)]
             }
-            if self.mayUpdatePc {
+            if self.mayUpdatePc || self.receivesPc {
                 vregs += [(.pc, false)]
             }
             switch useCurrentMemory {
@@ -815,29 +819,33 @@ extension VMGen {
             $0.field(name: "memoryIndex", type: .MemoryIndex)
             $0.field(name: "result", type: .LVReg)
         },
-        Instruction(name: "memoryGrow", documentation: "WebAssembly Core Instruction `memory.grow`", mayThrow: true, useCurrentMemory: .write) {
+        Instruction(name: "memoryGrow", documentation: "WebAssembly Core Instruction `memory.grow`", mayThrow: true, useCurrentMemory: .write, receivesPc: true) {
             $0.field(name: "result", type: .VReg)
             $0.field(name: "delta", type: .VReg)
             $0.field(name: "memory", type: .MemoryIndex)
         },
-        Instruction(name: "memoryInit", documentation: "WebAssembly Core Instruction `memory.init`", mayThrow: true) {
+        Instruction(name: "memoryInit", documentation: "WebAssembly Core Instruction `memory.init`", mayThrow: true, receivesPc: true) {
             $0.field(name: "segmentIndex", type: .UInt32)
             $0.field(name: "destOffset", type: .VReg)
             $0.field(name: "sourceOffset", type: .VReg)
             $0.field(name: "size", type: .VReg)
+            $0.field(name: "memory", type: .MemoryIndex)
         },
         Instruction(name: "memoryDataDrop", documentation: "WebAssembly Core Instruction `memory.drop`") {
             $0.field(name: "segmentIndex", type: .UInt32)
         },
-        Instruction(name: "memoryCopy", documentation: "WebAssembly Core Instruction `memory.copy`", mayThrow: true) {
+        Instruction(name: "memoryCopy", documentation: "WebAssembly Core Instruction `memory.copy`", mayThrow: true, receivesPc: true) {
             $0.field(name: "destOffset", type: .VReg)
             $0.field(name: "sourceOffset", type: .VReg)
             $0.field(name: "size", type: .LVReg)
+            $0.field(name: "destMemory", type: .MemoryIndex)
+            $0.field(name: "sourceMemory", type: .MemoryIndex)
         },
-        Instruction(name: "memoryFill", documentation: "WebAssembly Core Instruction `memory.fill`", mayThrow: true) {
+        Instruction(name: "memoryFill", documentation: "WebAssembly Core Instruction `memory.fill`", mayThrow: true, receivesPc: true) {
             $0.field(name: "destOffset", type: .VReg)
             $0.field(name: "value", type: .VReg)
             $0.field(name: "size", type: .LVReg)
+            $0.field(name: "memory", type: .MemoryIndex)
         },
     ]
 
@@ -879,26 +887,26 @@ extension VMGen {
             $0.field(name: "tableIndex", type: .UInt32)
             $0.field(name: "result", type: .LVReg)
         },
-        Instruction(name: "tableGrow", documentation: "WebAssembly Core Instruction `table.grow`", mayThrow: true) {
+        Instruction(name: "tableGrow", documentation: "WebAssembly Core Instruction `table.grow`", mayThrow: true, receivesPc: true) {
             $0.field(name: "tableIndex", type: .UInt32)
             $0.field(name: "result", type: .VReg)
             $0.field(name: "delta", type: .VReg)
             $0.field(name: "value", type: .VReg)
         },
-        Instruction(name: "tableFill", documentation: "WebAssembly Core Instruction `table.fill`", mayThrow: true) {
+        Instruction(name: "tableFill", documentation: "WebAssembly Core Instruction `table.fill`", mayThrow: true, receivesPc: true) {
             $0.field(name: "tableIndex", type: .UInt32)
             $0.field(name: "destOffset", type: .VReg)
             $0.field(name: "value", type: .VReg)
             $0.field(name: "size", type: .VReg)
         },
-        Instruction(name: "tableCopy", documentation: "WebAssembly Core Instruction `table.copy`", mayThrow: true) {
+        Instruction(name: "tableCopy", documentation: "WebAssembly Core Instruction `table.copy`", mayThrow: true, receivesPc: true) {
             $0.field(name: "sourceIndex", type: .UInt32)
             $0.field(name: "destIndex", type: .UInt32)
             $0.field(name: "destOffset", type: .VReg)
             $0.field(name: "sourceOffset", type: .VReg)
             $0.field(name: "size", type: .VReg)
         },
-        Instruction(name: "tableInit", documentation: "WebAssembly Core Instruction `table.init`", mayThrow: true) {
+        Instruction(name: "tableInit", documentation: "WebAssembly Core Instruction `table.init`", mayThrow: true, receivesPc: true) {
             $0.field(name: "tableIndex", type: .UInt32)
             $0.field(name: "segmentIndex", type: .UInt32)
             $0.field(name: "destOffset", type: .VReg)
@@ -1612,6 +1620,17 @@ extension VMGen {
         return slotForms + immForms
     }
 
+    // MARK: - Wide arithmetic instructions
+
+    /// The instructions of the wide arithmetic proposal. Each one writes the low
+    /// and the high half of a 128-bit result to two registers.
+    static let wideArithmeticInsts: [Instruction] = [
+        Instruction(name: "i64Add128", documentation: "WebAssembly Core Instruction `i64.add128`", immediateLayout: .binary128),
+        Instruction(name: "i64Sub128", documentation: "WebAssembly Core Instruction `i64.sub128`", immediateLayout: .binary128),
+        Instruction(name: "i64MulWideS", documentation: "WebAssembly Core Instruction `i64.mul_wide_s`", immediateLayout: .mulWide),
+        Instruction(name: "i64MulWideU", documentation: "WebAssembly Core Instruction `i64.mul_wide_u`", immediateLayout: .mulWide),
+    ]
+
     // MARK: - Instruction generation
 
     static func buildInstructions() -> [Instruction] {
@@ -1644,6 +1663,19 @@ extension VMGen {
 
                 This instruction can skip switching the current instance.
                 """,
+                isControl: true, mayUpdateFrame: true, immediateLayout: .call
+            ),
+            Instruction(
+                name: "internalCallSlow",
+                documentation: """
+                    Call a function in the same instance that `internalCall` cannot enter
+
+                    Never emitted by the translator. `compilingCall` rewrites itself to this
+                    instead of `internalCall` when the callee's frame image is too large for
+                    `internalCall`'s fixed-size copy, and `internalCall` dispatches to this when
+                    the new frame would exhaust the stack. It receives the `pc` of the operand
+                    `internalCall` was given, so it reads the same operand.
+                    """,
                 isControl: true, mayThrow: true, mayUpdateFrame: true, immediateLayout: .call
             ),
             Instruction(name: "callIndirect", documentation: "WebAssembly Core Instruction `call_indirect`",
@@ -1651,26 +1683,24 @@ extension VMGen {
                 $0.field(name: "tableIndex", type: .UInt32)
                 $0.field(name: "rawType", type: .UInt32)
                 $0.field(name: "index", type: .VReg)
-                $0.field(name: "spAddend", type: .VReg)
+                $0.field(name: "arguments", type: .VReg)
             },
-            Instruction(name: "resizeFrameHeader", documentation: """
-                        Resize the frame header by increasing param/result slots and copying `sizeToCopy`
-                        slots placed after the header
-                        """,
-                        mayThrow: true, mayUpdateFrame: true) {
-                $0.field(name: "delta", type: .VReg)
-                // A slot *count*, not a register, so it stays an unscaled index.
-                $0.field(name: "sizeToCopy", type: .UInt16)
-            },
+            // A tail call's `arguments` is the slot of its first argument, and
+            // `frameBase` is where the parameter area of the current frame
+            // starts, which is where the callee's parameter area goes.
             Instruction(name: "returnCall", documentation: "WebAssembly Core Instruction `return_call`",
                         isControl: true, mayThrow: true, mayUpdateFrame: true, useCurrentMemory: .write) {
                 $0.field(name: "rawCallee", type: .UInt64)
+                $0.field(name: "arguments", type: .VReg)
+                $0.field(name: "frameBase", type: .LVReg)
             },
             Instruction(name: "returnCallIndirect", documentation: "WebAssembly Core Instruction `return_call_indirect`",
                         isControl: true, mayThrow: true, mayUpdateFrame: true, useCurrentMemory: .write) {
                 $0.field(name: "tableIndex", type: .UInt32)
                 $0.field(name: "rawType", type: .UInt32)
                 $0.field(name: "index", type: .VReg)
+                $0.field(name: "arguments", type: .VReg)
+                $0.field(name: "frameBase", type: .LVReg)
             },
             Instruction(name: "unreachable", documentation: "WebAssembly Core Instruction `unreachable`",
                         isControl: true, mayThrow: true),
@@ -1796,25 +1826,52 @@ extension VMGen {
         var outOfFuelTrap = Instruction(
             name: "outOfFuelTrap",
             documentation: """
-                Raise `Trap(.outOfFuel)`. Dispatched to by `consumeFuel`; never emitted.
+                Suspend a resumable call at the failed `consumeFuel`, or raise `Trap(.outOfFuel)`.
+                Dispatched to by `consumeFuel`; never emitted.
 
-                Control-shaped so that it receives the program counter, which it records for a
-                future resumable-call API before throwing.
+                Control-shaped so that it receives the program counter, from which it finds the
+                `consumeFuel` to retry when the call resumes.
                 """,
             isControl: true, mayThrow: true
         )
         outOfFuelTrap.isTrapPseudoInstruction = true
         instructions += [consumeFuel, outOfFuelTrap]
+        var checkEpoch = Instruction(
+            name: "checkEpoch",
+            documentation: """
+                Check the engine's epoch against the store's deadline
+
+                Emitted at function entry and at loop headers, and only when the engine is
+                configured with epoch interruption. Reaching the deadline dispatches to
+                `epochDeadlineTrap`.
+                """
+        )
+        checkEpoch.mayDispatchToTrap = true
+        var epochDeadlineTrap = Instruction(
+            name: "epochDeadlineTrap",
+            documentation: """
+                Suspend a resumable call at the `checkEpoch` that reached the deadline, or raise
+                `Trap(.epochDeadlineReached)`. Dispatched to by `checkEpoch`; never emitted.
+
+                Control-shaped so that it receives the program counter, from which it finds the
+                `checkEpoch` to run again when the call resumes.
+                """,
+            isControl: true, mayThrow: true
+        )
+        epochDeadlineTrap.isTrapPseudoInstruction = true
+        instructions += [checkEpoch, epochDeadlineTrap]
         // Typed function references
         instructions += [
             Instruction(name: "callRef", documentation: "WebAssembly Core Instruction `call_ref`",
                         isControl: true, mayThrow: true, mayUpdateFrame: true, useCurrentMemory: .write) {
                 $0.field(name: "callee", type: .VReg)
-                $0.field(name: "spAddend", type: .VReg)
+                $0.field(name: "arguments", type: .VReg)
             },
             Instruction(name: "returnCallRef", documentation: "WebAssembly Core Instruction `return_call_ref`",
                         isControl: true, mayThrow: true, mayUpdateFrame: true, useCurrentMemory: .write) {
                 $0.field(name: "callee", type: .VReg)
+                $0.field(name: "arguments", type: .VReg)
+                $0.field(name: "frameBase", type: .LVReg)
             },
             Instruction(name: "refAsNonNull", documentation: "WebAssembly Core Instruction `ref.as_non_null`", mayThrow: true) {
                 $0.field(name: "value", type: .LVReg)
@@ -1827,6 +1884,98 @@ extension VMGen {
                 name: "brIfNotNull", documentation: "Conditional pc-relative branch if the condition is not a null reference",
                 isControl: true, mayUpdateFrame: false, immediateLayout: .brIfOperand),
         ]
+        // Multi-memory
+        instructions += [
+            Instruction(
+                name: "selectMemory",
+                documentation: """
+                    Point the current memory registers at the given memory of the current instance.
+
+                    Emitted around an instruction that accesses a memory other than 0 (multi-memory);
+                    memory instructions otherwise always access memory 0.
+                    """,
+                useCurrentMemory: .write
+            ) {
+                $0.field(name: "memory", type: .MemoryIndex)
+            },
+            Instruction(
+                name: "selectSharedMemory",
+                documentation: """
+                    `selectMemory` around an access to a shared memory, which also moves the trap guard.
+
+                    A shared memory's bounds check relies on faults in its guard pages. Kept apart
+                    from `selectMemory` so that the common handler makes no call and stays a leaf.
+                    """,
+                useCurrentMemory: .write
+            ) {
+                $0.field(name: "memory", type: .MemoryIndex)
+            },
+        ]
+        instructions += wideArithmeticInsts
+        instructions.append(Instruction(name: "i64XorShiftImm", documentation: "result = x ^ (x >> shift)") {
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "input", type: .VReg)
+            $0.field(name: "shift", type: .UInt32)
+        })
+        instructions.append(Instruction(name: "i64XorShiftMulImm", documentation: "result = (x ^ (x >> shift)) * multiplier, wrapping") {
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "input", type: .VReg)
+            $0.field(name: "multiplier", type: .VReg)
+            $0.field(name: "shift", type: .UInt16)
+        })
+        instructions.append(Instruction(name: "i32AddImmGlobalSet", documentation: "Add an immediate and store the result in a register and a global") {
+            $0.field(name: "rawGlobal", type: .UInt64)
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "lhs", type: .VReg)
+            $0.field(name: "imm", type: .Int32)
+        })
+        instructions.append(Instruction(name: "i32GlobalAddSet", documentation: "Read a global, add a register, and write both destinations") {
+            $0.field(name: "rawGlobal", type: .UInt64)
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "rhs", type: .VReg)
+        })
+        instructions.append(Instruction(name: "i32GlobalSubSet", documentation: "Read a global, subtract a register, and write both destinations", immediate: "I32GlobalAddSetOperand"))
+        var addLoad = Instruction(name: "i32AddImmLoad", documentation: "Add a wrapping address immediate and load i32", useCurrentMemory: .read) {
+            $0.field(name: "lhs", type: .VReg)
+            $0.field(name: "pointer", type: .VReg)
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "imm", type: .Int32)
+            $0.field(name: "offset", type: .UInt32)
+        }
+        addLoad.mayDispatchToTrap = true
+        instructions.append(addLoad)
+        var load32 = Instruction(name: "i32LoadMemory32", documentation: "Load i32 with a 32-bit address and static offset", useCurrentMemory: .read, immediateLayout: .accMemoryPointerResult)
+        load32.mayDispatchToTrap = true
+        instructions.append(load32)
+        instructions.append(Instruction(name: "returnCopy", documentation: "Copy a result slot and return", isControl: true, mayUpdateFrame: true, useCurrentMemory: .write, immediate: "CopyStackOperand"))
+        instructions.append(Instruction(name: "returnCopy2", documentation: "Copy two independent result slots and return", isControl: true, mayUpdateFrame: true, useCurrentMemory: .write, immediate: "CopyStack2Operand"))
+        instructions.append(Instruction(name: "compilingCopyCall", documentation: "Copy argument slots and call an internal function", isControl: true, mayThrow: true, mayUpdateFrame: true, immediateLayout: .copyCall))
+        instructions.append(Instruction(name: "internalCopyCall", documentation: "Copy argument slots and call an internal function", isControl: true, mayUpdateFrame: true, immediateLayout: .copyCall))
+        instructions.append(Instruction(name: "compilingCopy2Call", documentation: "Copy argument slots and call an internal function", isControl: true, mayThrow: true, mayUpdateFrame: true, immediateLayout: .copy2Call))
+        instructions.append(Instruction(name: "internalCopy2Call", documentation: "Copy argument slots and call an internal function", isControl: true, mayUpdateFrame: true, immediateLayout: .copy2Call))
+        instructions.append(Instruction(name: "i64XorShiftReturn", documentation: "Compute xor-shift, copy its result, and return", isControl: true, mayUpdateFrame: true, useCurrentMemory: .write) {
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "input", type: .VReg)
+            $0.field(name: "shift", type: .UInt32)
+            $0.field(name: "dest", type: .LVReg)
+        })
+        instructions.append(Instruction(name: "i64XorShiftMulPair", documentation: "Two dependent wrapping xor-shift-multiply operations, retaining both results") {
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "intermediate", type: .VReg)
+            $0.field(name: "input", type: .VReg)
+            $0.field(name: "multiplier0", type: .VReg)
+            $0.field(name: "multiplier1", type: .VReg)
+            $0.field(name: "shift0", type: .UInt16)
+            $0.field(name: "shift1", type: .UInt16)
+        })
+        var addBranch = Instruction(name: "i32AddImmBrIf", documentation: "Wrapping immediate add retaining its result followed by a conditional branch", isControl: true) {
+            $0.field(name: "result", type: .VReg)
+            $0.field(name: "lhs", type: .VReg)
+            $0.field(name: "imm", type: .Int32)
+            $0.field(name: "offset", type: .Int32)
+        }
+        addBranch.useIreg = .write
+        instructions.append(addBranch)
         return instructions
     }
 

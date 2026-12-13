@@ -3,6 +3,7 @@ import WasmTypes
 
 protocol WASTConstInstructionVisitor: InstructionVisitor {
     mutating func visitRefExtern(value: UInt32) throws(WatParserError)
+    mutating func visitRefHost(value: UInt32) throws(WatParserError)
 }
 
 /// A parser for WAST format.
@@ -39,7 +40,7 @@ struct WASTParser {
         guard let keyword = try parser.peekKeyword() else { return false }
         switch keyword {
         case "data", "elem", "tag", "export", "func",
-            "type", "global", "import", "memory",
+            "type", "rec", "global", "import", "memory",
             "start", "table":
             return true
         default:
@@ -53,23 +54,28 @@ struct WASTParser {
         return result
     }
 
-    struct ConstExpressionCollector: WASTConstInstructionVisitor {
+    struct ConstExpressionCollector: WASTConstInstructionVisitor, AnyInstructionVisitor {
+        typealias VisitorError = WatParserError
         var binaryOffset: Int = 0
         let addValue: (WASTConstValue) -> Void
 
-        mutating func visitI32Const(value: Int32) throws(WatParserError) { addValue(.i32(UInt32(bitPattern: value))) }
-        mutating func visitI64Const(value: Int64) throws(WatParserError) { addValue(.i64(UInt64(bitPattern: value))) }
-        mutating func visitF32Const(value: IEEE754.Float32) throws(WatParserError) { addValue(.f32(value.bitPattern)) }
-        mutating func visitF64Const(value: IEEE754.Float64) throws(WatParserError) { addValue(.f64(value.bitPattern)) }
-        mutating func visitV128Const(value: V128) throws(WatParserError) { addValue(.v128(value)) }
-        mutating func visitRefFunc(functionIndex: UInt32) throws(WatParserError) {
-            addValue(.refFunc(functionIndex: functionIndex))
-        }
-        mutating func visitRefNull(type: HeapType) throws(WatParserError) {
-            addValue(.refNull(type))
+        mutating func visit(_ instruction: Instruction) throws(WatParserError) {
+            switch instruction {
+            case .i32Const(let value): addValue(.i32(UInt32(bitPattern: value)))
+            case .i64Const(let value): addValue(.i64(UInt64(bitPattern: value)))
+            case .f32Const(let value): addValue(.f32(value.bitPattern))
+            case .f64Const(let value): addValue(.f64(value.bitPattern))
+            case .v128Const(let value): addValue(.v128(value))
+            case .refFunc(let functionIndex): addValue(.refFunc(functionIndex: functionIndex))
+            case .refNull(let type): addValue(.refNull(type))
+            default: throw WatParserError("unexpected instruction \(instruction) in a WAST value", location: nil)
+            }
         }
         func visitRefExtern(value: UInt32) throws(WatParserError) {
             addValue(.refExtern(value: value))
+        }
+        func visitRefHost(value: UInt32) throws(WatParserError) {
+            addValue(.refHost(value: value))
         }
     }
 
@@ -95,6 +101,7 @@ struct WASTParser {
             case .refNull(let heapTy): value = .refNull(heapTy)
             case .refFunc(let index): value = .refFunc(functionIndex: index)
             case .refExtern(let v): value = .refExtern(value: v)
+            case .refHost(let v): value = .refHost(value: v)
             }
             values.append(value)
         })
@@ -156,6 +163,7 @@ public enum WASTConstValue {
     case refNull(HeapType)
     case refFunc(functionIndex: UInt32)
     case refExtern(value: UInt32)
+    case refHost(value: UInt32)
 }
 
 public struct WASTInvoke {
@@ -210,6 +218,16 @@ public enum WASTExpectValue {
     /// A value that is expected to be a non-null reference
     /// to an extern, optionally with a specific value.
     case refExtern(value: UInt32?)
+    /// A value that is expected to be a non-null i31 reference.
+    case refI31
+    /// A value that is expected to be a non-null struct reference.
+    case refStruct
+    /// A value that is expected to be a non-null array reference.
+    case refArray
+    /// A value that is expected to be a non-null reference to an i31, struct or array.
+    case refEq
+    /// A value that is expected to be a host reference with a specific value.
+    case refHost(value: UInt32)
     /// A value that is expected to be a canonical NaN.
     /// Corresponds to `f32.const nan:canonical` in WAST.
     case f32CanonicalNaN
@@ -230,6 +248,11 @@ public enum WASTExpectValue {
 /// A directive in a WAST script.
 public enum WASTDirective {
     case module(ModuleDirective)
+    /// Instantiate a module defined by `(module definition ...)`.
+    ///
+    /// Example: `(module instance $I $M)` instantiates the definition `$M` and names the
+    /// instance `$I`. Without a module name, the most recent definition is instantiated.
+    case moduleInstance(instance: String?, module: String?)
     case assertInvalid(module: ModuleDirective, message: String)
     case assertMalformed(module: ModuleDirective, message: String)
     case assertReturn(execute: WASTExecute, results: [WASTExpectValue])
@@ -262,6 +285,15 @@ public enum WASTDirective {
         let keyword = try wastParser.parser.peekKeyword()
         switch keyword {
         case "module":
+            var lookahead = wastParser.parser
+            try lookahead.consume()
+            if try lookahead.takeKeyword("instance") {
+                wastParser.parser = lookahead
+                let instance = try wastParser.parser.takeId()
+                let module = try wastParser.parser.takeId()
+                try wastParser.parser.expect(.rightParen)
+                return .moduleInstance(instance: instance?.value, module: module?.value)
+            }
             return .module(try ModuleDirective.parse(wastParser: &wastParser))
         case "assert_invalid":
             try wastParser.parser.consume()
@@ -269,7 +301,7 @@ public enum WASTDirective {
             let message = try wastParser.parser.expectString()
             try wastParser.parser.expect(.rightParen)
             return .assertInvalid(module: module, message: message)
-        case "assert_malformed":
+        case "assert_malformed", "assert_malformed_custom":
             try wastParser.parser.consume()
             let module = try wastParser.parens { wastParser throws(WatParserError) in try ModuleDirective.parse(wastParser: &wastParser) }
             let message = try wastParser.parser.expectString()
@@ -350,13 +382,28 @@ public struct ModuleDirective {
     public let id: String?
     /// The location of the module in the source
     public let location: Location
+    /// Whether this is a `(module definition ...)`, which is validated but not instantiated
+    /// until a `(module instance ...)` directive names it.
+    public let isDefinition: Bool
+
+    init(source: ModuleSource, id: String?, location: Location, isDefinition: Bool = false) {
+        self.source = source
+        self.id = id
+        self.location = location
+        self.isDefinition = isDefinition
+    }
 
     static func parse(wastParser: inout WASTParser) throws(WatParserError) -> ModuleDirective {
         let location = wastParser.parser.lexer.location()
         try wastParser.parser.expectKeyword("module")
+        let isDefinition = try wastParser.parser.takeKeyword("definition")
         let id = try wastParser.parser.takeId()
-        let source = try ModuleSource.parse(wastParser: &wastParser)
-        return ModuleDirective(source: source, id: id?.value, location: location)
+        var source = try ModuleSource.parse(wastParser: &wastParser)
+        if let id, case .text(var wat) = source, wat.id == nil {
+            wat.id = .identifier(id.value)
+            source = .text(wat)
+        }
+        return ModuleDirective(source: source, id: id?.value, location: location, isDefinition: isDefinition)
     }
 }
 
@@ -377,7 +424,17 @@ public enum ModuleSource {
             }
         }
 
-        let watModule = try parseWAT(&wastParser.parser, features: wastParser.features)
+        let nameAnnot = try wastParser.parser.takeNameAnnotation()
+        if nameAnnot != nil, try wastParser.parser.takeNameAnnotation() != nil {
+            throw WatParserError("@name annotation: multiple module names", location: wastParser.parser.lexer.location())
+        }
+
+        var watModule = try parseWAT(&wastParser.parser, features: wastParser.features)
+
+        if let nameAnnot {
+            watModule.id = .annotation(nameAnnot)
+        }
+
         try wastParser.parser.skipParenBlock()
         return .text(watModule)
     }
