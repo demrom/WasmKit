@@ -1,4 +1,5 @@
 import WasmParser
+import _CWasmKit
 
 /// A budget for WebAssembly execution, measured in fuel.
 ///
@@ -37,13 +38,21 @@ public final class Store {
     /// Whether a budget was ever set. Distinguishes "unlimited" from a budget that happens to
     /// hold `UInt64.max`.
     private var hasFuel: Bool = false
-    /// The program counter of the fuel charge that exhausted the budget.
+    /// Whether the innermost guest execution on this store can be suspended: it runs as a
+    /// ``ResumableCall``, and no host function lies between it and the code asking.
     ///
-    /// Written on the out-of-fuel path and not read yet: resuming a suspended execution needs the
-    /// program counter of the charge in order to retry it, and recording it keeps that change
-    /// additive. It lives here rather than in `Execution` because adding a stored property there
-    /// grows the call and throw handlers noticeably, even though they never read it.
-    var fuelTrapPC: UnsafeRawPointer? = nil
+    /// Every entry into the guest sets it for its own duration and restores it on the way out, so
+    /// a plain call made by a host function inside a resumable call reads `false`. Only the cold
+    /// paths that would suspend read it. It lives here rather than in `Execution` because adding a
+    /// stored property there grows the call and throw handlers, even though they never read it.
+    var isSuspendable: Bool = false
+
+    /// The epoch at which guest code running on this store stops. `UInt64.max` means "never".
+    ///
+    /// In a ``Cell`` so that the `checkEpoch` handler reads it without an exclusivity check.
+    let epochDeadline = Cell<UInt64>(.max)
+    /// The engine's epoch, cached so that `checkEpoch` reaches it in one load.
+    let epochCounter: UnsafePointer<UInt64>
 
     /// The remaining execution budget of this store, or `nil` when execution is unlimited.
     /// (Default: `nil`)
@@ -89,6 +98,22 @@ public final class Store {
         self.engine = engine
         self.allocator = StoreAllocator(funcTypeInterner: engine.funcTypeInterner)
         self.isFuelMetered = engine.configuration.fuelMetering
+        self.epochCounter = UnsafePointer(engine.epochTicker.counter.address)
+    }
+
+    /// Stops guest code once the engine's epoch has advanced `ticks` times from now.
+    /// (Default: never)
+    ///
+    /// Guest code checks the epoch at function entries and loop headers. At the deadline, a
+    /// ``ResumableCall`` suspends with ``Suspension/Reason/epochDeadlineReached`` and any other
+    /// call traps. Zero stops at the next check. Set a new deadline before resuming, or the call
+    /// suspends again at once.
+    ///
+    /// - Note: This has no effect unless the store's engine was configured with
+    ///   ``EngineConfiguration/epochInterruption``.
+    public func setEpochDeadline(ticksBeyondCurrent ticks: UInt64) {
+        let (deadline, overflow) = wasmkit_epoch_load(epochCounter).addingReportingOverflow(ticks)
+        epochDeadline.value = overflow ? .max : deadline
     }
 }
 
@@ -146,7 +171,7 @@ struct HostFunctionEntity {
     /// preface.
     let parameterTypes: [ValueType]
     let resultTypes: [ValueType]
-    let layout: FrameHeaderLayout
+    let layout: ParameterAreaLayout
     /// Always the buffer-based form. A host function written against the
     /// array-based API is wrapped in one of these when it is created, so the
     /// engine has a single shape to call and only the functions that want

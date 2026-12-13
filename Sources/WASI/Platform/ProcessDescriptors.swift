@@ -1,0 +1,444 @@
+#if canImport(Darwin)
+    import Darwin
+#endif
+
+// The command bridge must mask pthread cancellation through each ownership
+// transfer, including receipt of any returned raw host descriptor.
+extension WASIBridgeToHost {
+    /// An open native description projected into the guest descriptor namespace.
+    /// The embedder keeps ownership of the incoming host descriptor.
+    @_spi(WASIPlatform) public struct InheritedDescriptor: Sendable {
+        public enum Kind: Sendable {
+            case file
+            /// A guest namespace label, not a path that the receiver opens.
+            case directory(preopen: String?)
+        }
+
+        public let descriptor: CInt
+        public let slot: UInt32
+        public let closeOnExec: Bool
+        public let kind: Kind
+        /// Optional guest read/write mode; it may only narrow the native mode.
+        public let guestAccess: FileAccessMode?
+
+        public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind = .file) {
+            self.init(descriptor: descriptor, slot: slot, closeOnExec: closeOnExec, kind: kind, guestAccess: nil)
+        }
+
+        public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind, guestAccess: FileAccessMode?) {
+            self.descriptor = descriptor
+            self.slot = slot
+            self.closeOnExec = closeOnExec
+            self.kind = kind
+            self.guestAccess = guestAccess
+        }
+    }
+
+    /// Duplicate a native FD snapshot into vacant extra guest slots (3 and above), atomically.
+    /// Open directories and their optional guest labels retain confinement.
+    /// Pass `confinePaths` to disable legacy path fallbacks even without directories.
+    /// This does not reconstruct stdio, socket resources, or custom rights.
+    @_spi(WASIPlatform) public func installInheritedProcessDescriptors(
+        _ inherited: [InheritedDescriptor], confinePaths: Bool = false
+    ) throws {
+        try installProcessDescriptors(inherited, exact: false, confinePaths: confinePaths, workingDirectory: nil)
+    }
+
+    /// Install a complete snapshot on an empty host-backed bridge configured
+    /// without stdio or preopens. Omitted slots stay closed, and even an empty
+    /// snapshot disables legacy ambient path lookup.
+    @_spi(WASIPlatform) public func installExactProcessDescriptors(_ inherited: [InheritedDescriptor]) throws {
+        try installProcessDescriptors(inherited, exact: true, workingDirectory: nil)
+    }
+
+    /// The caller retains ownership of the open working directory. It is not
+    /// assigned a guest descriptor slot.
+    @_spi(WASIPlatform) public func installExactProcessDescriptors(
+        _ inherited: [InheritedDescriptor], workingDirectory: CInt
+    ) throws {
+        try installProcessDescriptors(inherited, exact: true, workingDirectory: workingDirectory)
+    }
+
+    private func installProcessDescriptors(
+        _ inherited: [InheritedDescriptor], exact: Bool, confinePaths: Bool = false, workingDirectory: CInt?
+    ) throws {
+        #if canImport(Darwin)
+            guard inherited.count <= 256 else { throw WASIAbi.Errno.E2BIG }
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    guard underlying.fileSystem is HostFileSystem else { throw WASIAbi.Errno.ENOTSUP }
+                    if exact {
+                        guard table.slots.isEmpty, !table.usesDirectoryGrants else { throw WASIAbi.Errno.EBUSY }
+                    }
+                    let hasDirectories = inherited.contains {
+                        if case .directory = $0.kind { return true }
+                        return false
+                    }
+                    let restrictPaths = exact || confinePaths || hasDirectories
+                    if restrictPaths && !table.usesDirectoryGrants {
+                        // Mixing a legacy preopen with confined entries would
+                        // retain its ambient iOS lookup rules.
+                        for slot in table.slots {
+                            if case .directory = table[slot] { throw WASIAbi.Errno.ENOTSUP }
+                        }
+                    }
+                    var seen: Set<UInt32> = []
+                    for item in inherited {
+                        guard exact || item.slot >= 3, item.slot <= UInt32(Int32.max), seen.insert(item.slot).inserted else {
+                            throw WASIAbi.Errno.EINVAL
+                        }
+                        guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
+                        // A dup must not fill an invalid source number later in the grant.
+                        try valueOrErrno { fcntl(item.descriptor, F_GETFD) }
+                    }
+                    if let workingDirectory {
+                        guard try Self.transferableType(workingDirectory) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
+                    }
+                    var prepared: [(slot: UInt32, entry: FdEntry, fd: CInt, closeOnExec: Bool)] = []
+                    var heldDirectory: FileDescriptor?
+                    do {
+                        for item in inherited {
+                            let entry: FdEntry
+                            let fd: CInt
+                            switch item.kind {
+                            case .file:
+                                let hostAccess = try Self.transferableFileMode(item.descriptor, slot: item.slot, allowStreamSocket: exact)
+                                let accessMode = item.guestAccess ?? hostAccess
+                                guard hostAccess.isSuperset(of: accessMode) else { throw WASIAbi.Errno.ENOTSUP }
+                                fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
+                                entry = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: accessMode))
+                            case .directory(let label):
+                                guard item.guestAccess == nil else { throw WASIAbi.Errno.EINVAL }
+                                if let label, label.isEmpty || label.utf8.contains(0) { throw WASIAbi.Errno.EINVAL }
+                                guard try Self.transferableType(item.descriptor) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
+                                fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
+                                entry = .directory(DirEntry(preopenPath: label, fd: FileDescriptor(rawValue: fd), confinesPaths: true))
+                            }
+                            prepared.append((item.slot, entry, fd, item.closeOnExec))
+                        }
+                        if let workingDirectory {
+                            let fd = try valueOrErrno { fcntl(workingDirectory, F_DUPFD_CLOEXEC, 5) }
+                            heldDirectory = FileDescriptor(rawValue: fd)
+                        }
+                    } catch {
+                        for item in prepared { _ = Darwin.close(item.fd) }
+                        throw error
+                    }
+                    for item in prepared {
+                        table[item.slot] = item.entry
+                        if item.closeOnExec { table.closeOnExec.insert(item.slot) }
+                    }
+                    if exact { table.processWorkingDirectory = heldDirectory }
+                    if restrictPaths { table.usesDirectoryGrants = true }
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Duplicate one native file in the current guest descriptor table on Darwin.
+    /// The caller owns the close-on-exec copy and must close it. Callers using
+    /// POSIX thread cancellation must mask cancellation until the copy is closed
+    /// or registered for cleanup.
+    /// The native copy is for trusted host code: its access mode is not
+    /// narrowed to the guest's read/write rights.
+    /// A missing slot returns `EBADF`; directories, synthetic TTYs, and files
+    /// without a native descriptor return `ENOTSUP`.
+    @_spi(WASIPlatform) public func duplicateProcessFileDescriptor(at slot: UInt32) throws -> CInt {
+        #if canImport(Darwin)
+            try underlying.fdTable.withLock { table in
+                guard !table.isClosed, let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                guard case .file(let file) = entry, (file as? RegularFileEntry)?.isSyntheticTTY != true,
+                    let descriptor = file.hostFileDescriptor
+                else { throw WASIAbi.Errno.ENOTSUP }
+                return try valueOrErrno { fcntl(descriptor, F_DUPFD_CLOEXEC, 5) }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Install a pipe in two vacant guest slots at or above 3, with read-only
+    /// and write-only access. Darwin lacks atomic close-on-exec pipe creation;
+    /// embedders that fork natively must serialize fork with this operation.
+    @_spi(WASIPlatform) public func createProcessPipe() throws -> (read: Int32, write: Int32) {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    guard underlying.fileSystem is HostFileSystem else { throw WASIAbi.Errno.ENOTSUP }
+                    let reader = try Self.vacantProcessSlot(in: table, minimum: 3)
+                    let writer = try Self.vacantProcessSlot(in: table, minimum: reader + 1)
+                    var endpoints: [CInt] = [-1, -1]
+                    try valueOrErrno { Darwin.pipe(&endpoints) }
+                    defer { for endpoint in endpoints { _ = Darwin.close(endpoint) } }
+                    for endpoint in endpoints { try valueOrErrno { fcntl(endpoint, F_SETFD, FD_CLOEXEC) } }
+                    let readFD = try valueOrErrno { fcntl(endpoints[0], F_DUPFD_CLOEXEC, 5) }
+                    do {
+                        try valueOrErrno { fcntl(endpoints[1], F_SETNOSIGPIPE, 1) }
+                        let writeFD = try valueOrErrno { fcntl(endpoints[1], F_DUPFD_CLOEXEC, 5) }
+                        table[reader] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: readFD), accessMode: .read))
+                        table[writer] = .file(RegularFileEntry(fd: FileDescriptor(rawValue: writeFD), accessMode: .write))
+                    } catch {
+                        _ = Darwin.close(readFD)
+                        throw error
+                    }
+                    return (Int32(reader), Int32(writer))
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Replace `target` atomically with an owned copy of `source`. A live slot
+    /// duplicated onto itself is unchanged. A new target has guest CLOEXEC clear.
+    @_spi(WASIPlatform) public func duplicateProcessDescriptor(_ source: UInt32, to target: UInt32) throws {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                let displaced = try underlying.fdTable.withLock { table -> FdEntry? in
+                    guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
+                    guard target < UInt32(Int32.max) else { throw WASIAbi.Errno.EBADF }
+                    guard source != target else { return nil }
+                    let copy = try Self.copyProcessEntry(original)
+                    let displaced = table[target]
+                    table[target] = copy
+                    return displaced
+                }
+                // dup2 does not report close failures on the replaced descriptor.
+                if let entry = displaced?.asEntry(), !entry.isBorrowed { try? entry.close() }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Duplicate a live guest slot into the lowest vacant slot at or above `minimum`.
+    @_spi(WASIPlatform) public func duplicateProcessDescriptor(_ source: UInt32, minimum: UInt32) throws -> Int32 {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
+                    guard minimum < UInt32(Int32.max) else { throw WASIAbi.Errno.EINVAL }
+                    let target = try Self.vacantProcessSlot(in: table, minimum: minimum)
+                    table[target] = try Self.copyProcessEntry(original)
+                    return Int32(target)
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Query (-1), clear (0), or set (1) the guest CLOEXEC bit. Native flags are unchanged.
+    @_spi(WASIPlatform) public func processDescriptorFlags(_ slot: UInt32, value: Int32) throws -> Int32 {
+        try underlying.fdTable.withLock { table in
+            guard !table.isClosed, table[slot] != nil else { throw WASIAbi.Errno.EBADF }
+            switch value {
+            case -1: return table.closeOnExec.contains(slot) ? 1 : 0
+            case 0: table.closeOnExec.remove(slot)
+            case 1: table.closeOnExec.insert(slot)
+            default: throw WASIAbi.Errno.EINVAL
+            }
+            return 0
+        }
+    }
+
+    #if canImport(Darwin)
+        private static func vacantProcessSlot(in table: FdTable, minimum: UInt32) throws -> UInt32 {
+            var slot = minimum
+            // Int32.max is reserved for the cwd record in process handoff.
+            while slot < UInt32(Int32.max) {
+                if table[slot] == nil { return slot }
+                slot += 1
+            }
+            throw WASIAbi.Errno.EMFILE
+        }
+
+        private static func copyProcessEntry(_ entry: FdEntry) throws -> FdEntry {
+            switch entry {
+            case .file(let file as FdWASIFile) where (file as? RegularFileEntry)?.isSyntheticTTY != true:
+                let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode))
+            case .directory(let directory as DirEntry):
+                let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                // The open directory is duplicated, not its preopen name.
+                return .directory(DirEntry(preopenPath: nil, fd: FileDescriptor(rawValue: fd), confinesPaths: directory.confinesPaths))
+            default: throw WASIAbi.Errno.ENOTSUP
+            }
+        }
+    #endif
+
+    /// Borrow one coherent snapshot of every extra slot for synchronous handoff.
+    /// Descriptors are valid only during `body`. No table lock is held there.
+    /// Cancellation is disabled during `body`; perform only a bounded handoff, not blocking I/O.
+    /// Stdio must still consist of the three borrowed streams. Closed or redirected
+    /// stdio and unsupported extra entries are refused. Built-in directory
+    /// confined preopens carry their open descriptor and guest label, not a host path.
+    /// Legacy iOS directory entries that use ambient paths are unsupported.
+    /// A confined table with no directory slots must use the exact handoff:
+    /// an extra-slot list alone cannot carry its restriction.
+    @_spi(WASIPlatform) public func withExtraProcessDescriptors<Result>(
+        _ body: ([InheritedDescriptor]) throws -> Result
+    ) throws -> Result {
+        try withProcessDescriptors(exact: false, includeWorkingDirectory: false) { entries, _ in try body(entries) }
+    }
+
+    /// Borrow a complete native-backed guest descriptor snapshot. Missing slots
+    /// are omitted. Copies and the cancellation mask are scoped to `body`.
+    /// On iOS, the table must already use confined path lookup.
+    @_spi(WASIPlatform) public func withExactProcessDescriptors<Result>(
+        _ body: ([InheritedDescriptor]) throws -> Result
+    ) throws -> Result {
+        try withProcessDescriptors(exact: true, includeWorkingDirectory: false) { entries, _ in try body(entries) }
+    }
+
+    /// Borrow the table and optional held working directory in one snapshot.
+    /// Both are valid only during the synchronous callback.
+    @_spi(WASIPlatform) public func withExactProcessSnapshot<Result>(
+        _ body: ([InheritedDescriptor], CInt?) throws -> Result
+    ) throws -> Result {
+        try withProcessDescriptors(exact: true, includeWorkingDirectory: true, body)
+    }
+
+    private func withProcessDescriptors<Result>(
+        exact: Bool, includeWorkingDirectory: Bool, _ body: ([InheritedDescriptor], CInt?) throws -> Result
+    ) throws -> Result {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                var copies: [InheritedDescriptor] = []
+                var workingDirectory: CInt?
+                defer {
+                    for entry in copies { _ = Darwin.close(entry.descriptor) }
+                    if let workingDirectory { _ = Darwin.close(workingDirectory) }
+                }
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    #if os(iOS)
+                        // Exact install disables ambient iOS paths, even when
+                        // neither table has directory slots.
+                        if exact && !table.usesDirectoryGrants { throw WASIAbi.Errno.ENOTSUP }
+                    #endif
+                    if !exact {
+                        for slot in UInt32(0)...2 {
+                            guard table[slot]?.asFile() is StdioFileEntry else { throw WASIAbi.Errno.ENOTSUP }
+                        }
+                    }
+                    let slots = table.slots.filter { exact || $0 >= 3 }.sorted()
+                    if !exact && table.usesDirectoryGrants {
+                        // Without a directory the receiving extra-slot install cannot
+                        // distinguish this table from one using legacy path fallbacks.
+                        let carriesConfinement = slots.contains { slot in
+                            if case .directory = table[slot] { return true }
+                            return false
+                        }
+                        guard carriesConfinement else { throw WASIAbi.Errno.ENOTSUP }
+                    }
+                    guard slots.count <= 256 else { throw WASIAbi.Errno.E2BIG }
+                    let sources = try slots.map { slot -> InheritedDescriptor in
+                        guard slot <= UInt32(Int32.max), let entry = table[slot] else { throw WASIAbi.Errno.ENOTSUP }
+                        let source: CInt
+                        let kind: InheritedDescriptor.Kind
+                        let guestAccess: FileAccessMode?
+                        switch entry {
+                        case .file(let file as FdWASIFile) where exact || file is RegularFileEntry:
+                            guard (file as? RegularFileEntry)?.isSyntheticTTY != true else { throw WASIAbi.Errno.ENOTSUP }
+                            source = file.fd.rawValue
+                            let hostAccess = try Self.transferableFileMode(source, slot: slot, allowStreamSocket: exact)
+                            guard exact ? hostAccess.isSuperset(of: file.accessMode) : hostAccess == file.accessMode else {
+                                throw WASIAbi.Errno.ENOTSUP
+                            }
+                            guestAccess = exact ? file.accessMode : nil
+                            kind = .file
+                        case .directory(let directory as DirEntry):
+                            #if os(iOS)
+                                // A held descriptor cannot represent legacy
+                                // path fallbacks or the synthetic tty.
+                                guard directory.confinesPaths else { throw WASIAbi.Errno.ENOTSUP }
+                            #endif
+                            source = directory.fd.rawValue
+                            guard try Self.transferableType(source) == S_IFDIR else { throw WASIAbi.Errno.ENOTDIR }
+                            kind = .directory(preopen: directory.preopenPath)
+                            guestAccess = nil
+                        default:
+                            throw WASIAbi.Errno.ENOTSUP
+                        }
+                        return InheritedDescriptor(
+                            descriptor: source, slot: slot, closeOnExec: table.closeOnExec.contains(slot),
+                            kind: kind, guestAccess: guestAccess)
+                    }
+                    for entry in sources {
+                        let fd = try valueOrErrno { fcntl(entry.descriptor, F_DUPFD_CLOEXEC, 5) }
+                        copies.append(
+                            InheritedDescriptor(
+                                descriptor: fd, slot: entry.slot, closeOnExec: entry.closeOnExec,
+                                kind: entry.kind, guestAccess: entry.guestAccess))
+                    }
+                    if includeWorkingDirectory, let fd = table.processWorkingDirectory {
+                        workingDirectory = try valueOrErrno { fcntl(fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                    }
+                }
+                return try body(copies, workingDirectory)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    #if canImport(Darwin)
+        private static func transferableType(_ fd: CInt) throws -> mode_t {
+            var attributes = stat()
+            try valueOrErrno { Darwin.fstat(fd, &attributes) }
+            return attributes.st_mode & S_IFMT
+        }
+
+        private static func transferableFileMode(_ fd: CInt, slot: UInt32, allowStreamSocket: Bool) throws -> FileAccessMode {
+            let type: mode_t
+            do {
+                type = try transferableType(fd)
+            } catch let error as WASIAbi.Errno where error == .EPERM && (slot == 1 || slot == 2) {
+                // ExtensionKit can deny metadata for an already-open output stream.
+                // Writable Darwin descriptors cannot refer to directories.
+                let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
+                let mode = flags & O_ACCMODE
+                guard flags & O_EVTONLY == 0, mode == O_WRONLY || mode == O_RDWR else { throw error }
+                var socketType: CInt = 0
+                var socketTypeSize = socklen_t(MemoryLayout<CInt>.size)
+                if getsockopt(fd, SOL_SOCKET, SO_TYPE, &socketType, &socketTypeSize) == 0 {
+                    try validateTransferableSocket(fd, type: socketType, allowed: allowStreamSocket)
+                } else if errno != ENOTSOCK {
+                    throw error
+                }
+                return mode == O_WRONLY ? .write : [.read, .write]
+            }
+            switch type {
+            case S_IFREG, S_IFCHR, S_IFIFO: break
+            case S_IFSOCK where allowStreamSocket:
+                var type: CInt = 0
+                var typeSize = socklen_t(MemoryLayout<CInt>.size)
+                try valueOrErrno { getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) }
+                try validateTransferableSocket(fd, type: type, allowed: allowStreamSocket)
+            default: throw WASIAbi.Errno.ENOTSUP
+            }
+            let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
+            switch flags & O_ACCMODE {
+            case O_RDONLY: return .read
+            case O_WRONLY: return .write
+            case O_RDWR: return [.read, .write]
+            default: throw WASIAbi.Errno.ENOTSUP
+            }
+        }
+
+        private static func validateTransferableSocket(_ fd: CInt, type: CInt, allowed: Bool) throws {
+            guard allowed, type == SOCK_STREAM else { throw WASIAbi.Errno.ENOTSUP }
+            var peer = sockaddr()
+            var peerSize = socklen_t(MemoryLayout<sockaddr>.size)
+            guard getpeername(fd, &peer, &peerSize) == 0, peer.sa_family == sa_family_t(AF_UNIX) else {
+                throw WASIAbi.Errno.ENOTSUP
+            }
+        }
+    #endif
+
+}

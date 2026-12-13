@@ -340,7 +340,7 @@ struct TableEntity: ~Copyable {
     var limits: Limits { tableType.limits }
 
     static func maxSize(isMemory64: Bool) -> UInt64 {
-        return UInt64(UInt32.max)
+        return isMemory64 ? UInt64.max : UInt64(UInt32.max)
     }
 
     /// The raw slot value for a reference, where `0` is always null.
@@ -369,6 +369,9 @@ struct TableEntity: ~Copyable {
             return .exception(raw == 0 ? nil : raw &- 1)
         case .abstract(.funcRef), .concrete:
             return .function(raw == 0 ? nil : raw)
+        case .abstract(.any), .abstract(.eq), .abstract(.i31), .abstract(.structRef), .abstract(.arrayRef),
+            .abstract(.noneRef), .abstract(.noExtern), .abstract(.noFunc), .abstract(.noExn):
+            preconditionFailure("GC reference type \(type) is not supported yet")
         }
     }
 
@@ -399,20 +402,24 @@ struct TableEntity: ~Copyable {
 
     /// > Note: https://webassembly.github.io/spec/core/exec/modules.html#grow-table
     /// Returns true if gorwth succeeds, otherwise returns false
-    mutating func grow(by growthSize: UInt64, value: Reference, resourceLimiter: any ResourceLimiter) throws -> Bool {
-        let oldSize = UInt64(elements.count)
-        guard !UInt64(elements.count).addingReportingOverflow(growthSize).overflow else {
-            return false
-        }
+    /// Whether the table's limits refuse growing it by `growthSize` elements, which
+    /// ``grow(by:value:resourceLimiter:)`` would report as `false` without asking the resource
+    /// limiter.
+    func refusesGrowth(by growthSize: UInt64) -> Bool {
+        newElementCount(growingBy: growthSize) == nil
+    }
 
+    /// The element count after growing by `growthSize`, or `nil` when the limits refuse it.
+    private func newElementCount(growingBy growthSize: UInt64) -> Int? {
+        let (newSize, overflow) = UInt64(elements.count).addingReportingOverflow(growthSize)
         let maxLimit = limits.max ?? (limits.isMemory64 ? UInt64.max : UInt64(UInt32.max))
-
-        let newSize = oldSize + growthSize
-        if newSize > maxLimit {
-            return false
-        }
+        guard !overflow, newSize <= maxLimit else { return nil }
         // A table64 can name more elements than the host can index.
-        guard let newElementCount = Int(exactly: newSize) else {
+        return Int(exactly: newSize)
+    }
+
+    mutating func grow(by growthSize: UInt64, value: Reference, resourceLimiter: any ResourceLimiter) throws -> Bool {
+        guard let newElementCount = newElementCount(growingBy: growthSize) else {
             return false
         }
         guard try resourceLimiter.limitTableGrowth(to: newElementCount) else {
@@ -584,10 +591,11 @@ struct MemoryEntity: ~Copyable {
     static let pageSize = 64 * 1024
 
     static func maxPageCount(isMemory64: Bool) -> UInt64 {
-        // Shift in the UInt64 domain: `1 << 32` would be evaluated as `Int`,
-        // which is 32 bits wide on targets like riscv32, wrapping to zero and
-        // rejecting every guest that declares a memory.
-        isMemory64 ? UInt64.max : (UInt64(1) << 32) / UInt64(pageSize)
+        // The pages that fit in the 32- or 64-bit address space. Shift in the
+        // UInt64 domain: `1 << 32` would be evaluated as `Int`, which is 32 bits
+        // wide on targets like riscv32, wrapping to zero and rejecting every guest
+        // that declares a memory.
+        (UInt64(1) << (isMemory64 ? 48 : 16))
     }
 
     private struct MallocStorage {
@@ -639,7 +647,7 @@ struct MemoryEntity: ~Copyable {
 
     /// Backing storage for a linear memory; shared memories are the `.shared` case.
     private enum Storage {
-        #if (os(macOS) || os(Linux)) && !$Embedded
+        #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
             case mprotect(MprotectLinearMemory)
             case shared(SharedMemoryStorage)
         #endif
@@ -653,7 +661,7 @@ struct MemoryEntity: ~Copyable {
             engineConfiguration: EngineConfiguration
         ) throws(Trap) {
             if isShared {
-                #if (os(macOS) || os(Linux)) && !$Embedded
+                #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                     self = .shared(try SharedMemoryStorage(initialBytes: initialBytes, maxBytes: maxBytes, isMemory64: isMemory64, engineConfiguration: engineConfiguration))
                     return
                 #else
@@ -661,7 +669,7 @@ struct MemoryEntity: ~Copyable {
                 #endif
             }
 
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 if !isMemory64, engineConfiguration.memoryBoundsChecking == .mprotect {
                     let reservationSize = MprotectLinearMemory.wasm32ReservationSize(offsetGuardSize: engineConfiguration.memoryOffsetGuardSize)
                     do {
@@ -677,13 +685,13 @@ struct MemoryEntity: ~Copyable {
 
         var data: UnsafeBufferPointer<UInt8> {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(let memory):
                     return memory.makeBufferPointer()
             #endif
             case .malloc(let buffer):
                 return buffer.data
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared(let shared):
                     return UnsafeBufferPointer(
                         start: shared.basePointer.assumingMemoryBound(to: UInt8.self),
@@ -695,13 +703,13 @@ struct MemoryEntity: ~Copyable {
 
         var baseAddress: UnsafeMutableRawPointer? {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(let memory):
                     return memory.baseAddress
             #endif
             case .malloc(let buffer):
                 return buffer.baseAddress
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared(let shared):
                     return shared.basePointer
             #endif
@@ -710,13 +718,13 @@ struct MemoryEntity: ~Copyable {
 
         var byteCount: Int {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(let memory):
                     return memory.committedSize
             #endif
             case .malloc(let buffer):
                 return buffer.byteCount
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared(let shared):
                     return shared.currentByteCount.load(ordering: .acquiring)
             #endif
@@ -725,13 +733,13 @@ struct MemoryEntity: ~Copyable {
 
         var trapGuardReservationSize: Int {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(let memory):
                     return memory.reservationSize
             #endif
             case .malloc(let buffer):
                 return buffer.trapGuardReservationSize
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared(let shared):
                     return shared.reservationSize
             #endif
@@ -743,13 +751,13 @@ struct MemoryEntity: ~Copyable {
         /// whose real bound is enforced by the guard pages via the trap guard.
         var boundsCheckLimit: Int {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(let memory):
                     return memory.committedSize
             #endif
             case .malloc(let buffer):
                 return buffer.byteCount
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared(let shared):
                     return shared.reservationSize
             #endif
@@ -761,7 +769,7 @@ struct MemoryEntity: ~Copyable {
         /// bounds/limiter/commit atomically; the single-threaded backings check then commit.
         mutating func grow(by pageCount: Int, maxPageCount: UInt64, resourceLimiter: any ResourceLimiter) throws -> Int {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(var memory):
                     guard let target = try Self.checkGrow(currentBytes: memory.committedSize, by: pageCount, maxPageCount: maxPageCount, resourceLimiter: resourceLimiter) else { return -1 }
                     try memory.grow(to: target.newByteCount)
@@ -773,7 +781,7 @@ struct MemoryEntity: ~Copyable {
                 try buffer.grow(to: target.newByteCount)
                 self = .malloc(buffer)
                 return target.oldPages
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared(let shared):
                     return try shared.grow(by: pageCount, resourceLimiter: resourceLimiter)
             #endif
@@ -798,13 +806,13 @@ struct MemoryEntity: ~Copyable {
 
         func deallocate() {
             switch self {
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .mprotect(let memory):
                     memory.deallocate()
             #endif
             case .malloc(let buffer):
                 buffer.deallocate()
-            #if (os(macOS) || os(Linux)) && !$Embedded
+            #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
                 case .shared:
                     // Ref-counted; ARC frees the backing when the last importer is released.
                     break
@@ -818,7 +826,7 @@ struct MemoryEntity: ~Copyable {
 
     /// The shared backing's `atomic.wait`/`notify` parking lot, or nil if not shared.
     var sharedParkingLot: AtomicParkingLot? {
-        #if (os(macOS) || os(Linux)) && !$Embedded
+        #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
             if case .shared(let shared) = storage { return shared.parkingLot }
         #endif
         return nil
@@ -853,7 +861,7 @@ struct MemoryEntity: ~Copyable {
         limit = memoryType
     }
 
-    #if (os(macOS) || os(Linux)) && !$Embedded
+    #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
         /// Creates a memory entity for a shared memory backed by pre-allocated `SharedMemoryStorage`.
         init(_ memoryType: MemoryType, sharedStorage: SharedMemoryStorage) {
             precondition(memoryType.shared)
@@ -878,6 +886,14 @@ struct MemoryEntity: ~Copyable {
     var boundsCheckLimit: Int { storage.boundsCheckLimit }
 
     var trapGuardReservationSize: Int { storage.trapGuardReservationSize }
+
+    /// Whether the memory's limits refuse growing it by `pageCount` pages, which ``grow(by:resourceLimiter:)``
+    /// would report as -1 without asking the resource limiter.
+    func refusesGrowth(by pageCount: Int) -> Bool {
+        let (newPageCount, pageOverflow) = (byteCount / MemoryEntity.pageSize).addingReportingOverflow(pageCount)
+        return pageOverflow || UInt64(newPageCount) > maxPageCount
+            || newPageCount.multipliedReportingOverflow(by: MemoryEntity.pageSize).overflow
+    }
 
     /// > Note:
     /// <https://webassembly.github.io/spec/core/exec/modules.html#grow-mem>
@@ -962,6 +978,35 @@ extension MemoryEntity: ValidatableEntity {
 
 typealias InternalMemory = EntityHandle<MemoryEntity>
 
+extension InternalMemory {
+    /// Implements `memory.copy` from `sourceMemory` into this memory, which may
+    /// be the same memory.
+    func copy(from sourceMemory: InternalMemory, sourceOffset: UInt64, destOffset: UInt64, count: UInt64) throws {
+        if self == sourceMemory {
+            try withValue { try $0.copy(from: sourceOffset, to: destOffset, count: count) }
+            return
+        }
+        // Read the source's extent before opening this memory's access: reaching
+        // through a second entity handle from inside `withValue` miscompiles in a
+        // release build (see ``Execution/memoryInit(sp:immediate:)``).
+        let (sourceBase, sourceByteCount) = sourceMemory.withValue { ($0.baseAddress, $0.byteCount) }
+        try withValue { destination in
+            let (destinationEnd, destinationOverflow) = destOffset.addingReportingOverflow(count)
+            let (sourceEnd, sourceOverflow) = sourceOffset.addingReportingOverflow(count)
+            guard !destinationOverflow, destinationEnd <= destination.byteCount,
+                !sourceOverflow, sourceEnd <= sourceByteCount
+            else {
+                throw Trap(.memoryOutOfBounds)
+            }
+            let count = Int(count)
+            guard count > 0, let destinationBase = destination.baseAddress, let sourceBase else { return }
+            // Two memories never overlap, so a plain copy is enough.
+            destinationBase.advanced(by: Int(destOffset))
+                .copyMemory(from: sourceBase.advanced(by: Int(sourceOffset)), byteCount: count)
+        }
+    }
+}
+
 /// A WebAssembly `memory` instance.
 /// > Note:
 /// <https://webassembly.github.io/spec/core/exec/runtime.html#memory-instances>
@@ -1006,7 +1051,7 @@ public struct Memory: Equatable {
         )
     }
 
-    #if (os(macOS) || os(Linux)) && !$Embedded
+    #if (os(macOS) || os(iOS) || os(Linux) || os(Android)) && !$Embedded
         /// Creates a store-local wrapper around a store-independent shared-memory backing.
         ///
         /// The resulting ``Memory`` belongs to `store` and must not be shared
@@ -1046,29 +1091,37 @@ public struct Memory: Equatable {
 
 extension Memory: GuestMemory {
     /// Executes the given closure with an immutable buffer pointer to the host memory region mapped as guest memory.
+    ///
+    /// - Throws: A ``Trap`` for an out of bounds memory access if the `count` bytes at
+    ///   `offset` do not lie inside the memory. An empty range is accepted at any `offset`.
     public func withUnsafeBufferPointer<T>(
         offset: UInt,
         count: Int,
         _ body: (UnsafeRawBufferPointer) throws -> T
-    ) rethrows -> T {
-        return try handle.withValue { memory in
-            precondition(Int(offset) + count <= memory.byteCount, "Memory access out of bounds")
-            guard let base = memory.baseAddress else {
-                preconditionFailure("Memory has no base address")
-            }
-            let start = base.advanced(by: Int(offset))
-            return try body(UnsafeRawBufferPointer(start: UnsafeRawPointer(start), count: count))
+    ) throws -> T {
+        try withUnsafeMutableBufferPointer(offset: offset, count: count) { buffer in
+            try body(UnsafeRawBufferPointer(buffer))
         }
     }
 
     /// Executes the given closure with a mutable buffer pointer to the host memory region mapped as guest memory.
+    ///
+    /// - Throws: A ``Trap`` for an out of bounds memory access if the `count` bytes at
+    ///   `offset` do not lie inside the memory. An empty range is accepted at any `offset`.
     public func withUnsafeMutableBufferPointer<T>(
         offset: UInt,
         count: Int,
         _ body: (UnsafeMutableRawBufferPointer) throws -> T
-    ) rethrows -> T {
+    ) throws -> T {
+        precondition(count >= 0, "Negative byte count")
+        // An empty range is never dereferenced, so it may start anywhere,
+        // including past the end of memory or in a memory with no storage.
+        guard count > 0 else { return try body(UnsafeMutableRawBufferPointer(start: nil, count: 0)) }
         return try handle.withValue { memory in
-            precondition(Int(offset) + count <= memory.byteCount, "Memory access out of bounds")
+            // Written so that neither side can overflow, whatever `offset` is.
+            guard count <= memory.byteCount, offset <= UInt(memory.byteCount - count) else {
+                throw Trap(.memoryOutOfBounds)
+            }
             guard let base = memory.baseAddress else {
                 preconditionFailure("Memory has no base address")
             }
@@ -1371,7 +1424,7 @@ extension EntityHandle<HostFunctionEntity> {
     var type: InternedFuncType { withValue { $0.type } }
     var parameterTypes: [ValueType] { withValue { $0.parameterTypes } }
     var resultTypes: [ValueType] { withValue { $0.resultTypes } }
-    var layout: FrameHeaderLayout { withValue { $0.layout } }
+    var layout: ParameterAreaLayout { withValue { $0.layout } }
     var implementation: Function.RawImplementation { withValue { $0.implementation } }
 }
 

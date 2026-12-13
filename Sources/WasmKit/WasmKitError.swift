@@ -105,6 +105,10 @@ extension WasmKitError.Message {
         Self("alignment 2**\(memarg.align) is out of limit \(naturalAlignment)")
     }
 
+    static func memArgOffsetOutOfRange(offset: UInt64) -> Self {
+        Self("offset out of range: \(offset) does not fit a 32-bit memory")
+    }
+
     static var globalSetConstant: Self {
         Self("cannot set a constant global")
     }
@@ -282,6 +286,10 @@ extension WasmKitError.Message {
 
     static func invalidConstExpressionArity(count: Int) -> Self {
         Self("constant expression must produce exactly one value, but produced \(count)")
+    }
+
+    static func mutableGlobalInConstExpression(index: UInt32) -> Self {
+        Self("constant expression required: global \(index) is mutable")
     }
 
     static func illegalConstExpressionInstruction(_ constInst: WasmParser.Instruction) -> Self {

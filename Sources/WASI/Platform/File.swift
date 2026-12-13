@@ -29,6 +29,11 @@ extension FdWASIFile {
         )
     }
 
+    func setFilestatSize(_ size: WASIAbi.FileSize) throws {
+        guard accessMode.contains(.write) else { throw WASIAbi.Errno.EBADF }
+        try fd.truncate(size: WASIAbi.hostOffset(size))
+    }
+
     func sync() throws {
         try fd.sync()
     }
@@ -50,20 +55,13 @@ extension FdWASIFile {
                     try fd.write(UnsafeRawBufferPointer($0))
                 })
         }
-        // for debugging purposes
-        for index in 0..<buffers.count {
-            try buffers.withHostBuffer(at: index) {
-                let typedPtr = $0.bindMemory(to: CChar.self)
-                let decompressedString = String(cString: typedPtr.baseAddress!)
-                NSLog("writing on \(fd.rawValue): \(decompressedString)")
-                return 0
-            }
-        }
+        // WASI iovecs are byte-counted and need not contain a NUL.
         return bytesWritten
     }
 
     @inlinable
     func pwrite(vectored buffers: GuestBuffers, offset: WASIAbi.FileSize) throws -> WASIAbi.Size {
+        guard accessMode.contains(.write) else { throw WASIAbi.Errno.EBADF }
         // TODO: Use `pwritev`
         var currentOffset = try WASIAbi.hostOffset(offset)
         for index in 0..<buffers.count {
@@ -115,6 +113,10 @@ extension FdWASIFile {
 struct RegularFileEntry: FdWASIFile {
     let fd: FileDescriptor
     let accessMode: FileAccessMode
+    // The legacy iOS /dev/tty path borrows the embedder's synthetic handle.
+    var isSyntheticTTY = false
+
+    var isBorrowed: Bool { isSyntheticTTY }
 }
 
 extension FdWASIFile {

@@ -152,6 +152,11 @@ extension WASIEntry {
 struct FdTable {
     private var map: [WASIAbi.Fd: FdEntry]
     private var nextFd: WASIAbi.Fd
+    private(set) var isClosed = false
+    var closeOnExec: Set<WASIAbi.Fd> = []
+    // Installing a held directory permanently disables ambient path fallbacks.
+    var usesDirectoryGrants = false
+    var processWorkingDirectory: FileDescriptor?
 
     init() {
         self.map = [:]
@@ -162,8 +167,13 @@ struct FdTable {
     /// Inserts a resource as the given file descriptor
     subscript(_ fd: WASIAbi.Fd) -> FdEntry? {
         get { self.map[fd] }
-        set { self.map[fd] = newValue }
+        set {
+            self.map[fd] = newValue
+            closeOnExec.remove(fd)
+        }
     }
+
+    var slots: Dictionary<WASIAbi.Fd, FdEntry>.Keys { map.keys }
 
     /// Whether another descriptor can be installed, i.e. the table is below capacity.
     var hasCapacity: Bool {
@@ -190,11 +200,15 @@ struct FdTable {
 
     /// Closes all owned file descriptors, skipping borrowed ones (e.g. stdio).
     mutating func closeAll() throws {
+        isClosed = true
         var firstError: (any Error)?
+        if let directory = processWorkingDirectory {
+            processWorkingDirectory = nil
+            do { try directory.close() } catch { firstError = error }
+        }
         for (_, entry) in map {
             let wasiEntry = entry.asEntry()
             guard !wasiEntry.isBorrowed else { continue }
-            if (wasiEntry.hostFileDescriptor == 4) { continue } // don't close /dev/tty
             do {
                 try wasiEntry.close()
             } catch {
@@ -202,6 +216,7 @@ struct FdTable {
             }
         }
         map = map.filter { $0.value.asEntry().isBorrowed }
+        closeOnExec.formIntersection(map.keys)
         if let firstError { throw firstError }
     }
 }

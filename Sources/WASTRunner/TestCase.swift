@@ -103,7 +103,14 @@ class WASTRunContext {
     let rootPath: String
     private var namedModuleInstances: [String: Instance] = [:]
     var currentInstance: Instance?
+    /// Modules from `(module definition ...)`, instantiated later by `(module instance ...)`.
+    var namedModuleDefinitions: [String: Module] = [:]
+    var lastModuleDefinition: Module?
     var importsSpace = Imports()
+    /// Why the current module was skipped, if it was; the directives that use it are skipped too.
+    var skippedCurrentModule: String?
+    /// Why each named module was skipped.
+    var skippedNamedModules: [String: String] = [:]
 
     init(store: Store, rootPath: String) {
         self.store = store
@@ -119,7 +126,12 @@ class WASTRunContext {
 }
 
 extension TestCase {
-    func run(spectestModule: Module, configuration: EngineConfiguration, handler: @escaping (TestCase, Location, Result) -> Void) throws {
+    /// - Parameter skip: Why each directive to skip is skipped, keyed by the line it starts on.
+    ///   Skipping a module also skips the directives that use it.
+    func run(
+        spectestModule: Module, configuration: EngineConfiguration, skip: [Int: String] = [:],
+        handler: @escaping (TestCase, Location, Result) -> Void
+    ) throws {
         guard let data = FileManager.default.contents(atPath: path) else {
             assertionFailure("failed to load \(path)")
             return
@@ -145,27 +157,98 @@ extension TestCase {
         {
             context.importsSpace.define(module: "spectest", name: "shared_memory", sharedMemory)
         }
-        do {
-            while let (directive, location) = try content.nextDirective() {
-                do {
-                    if let result = try context.run(directive: directive) {
-                        handler(self, location, result)
-                    }
-                } catch let error {
-                    handler(self, location, .failed("\(error)"))
-                }
+        while let (parsed, location) = content.nextDirectiveResult() {
+            // Computing a line scans the script up to it, so only do so when there is a skip.
+            if !skip.isEmpty, let reason = skip[location.computeLineAndColumn().line] {
+                context.skip(parsed, reason: reason)
+                handler(self, location, .skipped(reason))
+                continue
             }
-        } catch let parseError {
-            if let location = parseError.location {
-                handler(self, location, .failed(parseError.message))
-            } else {
-                throw parseError
+            let directive: WASTDirective
+            switch parsed {
+            case .success(let parsed):
+                directive = parsed
+            case .failure(let failure):
+                if failure.module != nil {
+                    context.currentInstance = nil
+                    context.skippedCurrentModule = nil
+                }
+                handler(self, location, .failed("\(failure.error)"))
+                continue
+            }
+            switch directive {
+            case .module(let module) where !module.isDefinition:
+                // A new current module replaces a skipped one.
+                context.skippedCurrentModule = nil
+            case .moduleInstance:
+                context.skippedCurrentModule = nil
+            default: break
+            }
+            if let reason = context.skipReason(for: directive) {
+                context.skip(parsed, reason: reason)
+                handler(self, location, .skipped(reason))
+                continue
+            }
+            do {
+                if let result = try context.run(directive: directive) {
+                    handler(self, location, result)
+                }
+            } catch let error {
+                handler(self, location, .failed("\(error)"))
             }
         }
     }
 }
 
 extension WASTRunContext {
+    /// Records a skipped directive, so that the directives that use a skipped module are
+    /// skipped as well.
+    func skip(_ directive: Swift.Result<WASTDirective, WASTDirectiveError>, reason: String) {
+        let moduleId: String?
+        let isDefinition: Bool
+        switch directive {
+        case .success(.module(let module)): (moduleId, isDefinition) = (module.id, module.isDefinition)
+        case .success(.moduleInstance(let instance, _)): (moduleId, isDefinition) = (instance, false)
+        case .failure(let failure):
+            guard let module = failure.module else { return }
+            (moduleId, isDefinition) = (module.id, module.isDefinition)
+        case .success: return
+        }
+        if let moduleId {
+            skippedNamedModules[moduleId] = reason
+        }
+        // A definition is not instantiated, so it leaves the current module alone.
+        if !isDefinition {
+            currentInstance = nil
+            skippedCurrentModule = reason
+        }
+    }
+
+    /// Why `directive` is skipped because it uses a skipped module, if it does.
+    func skipReason(for directive: WASTDirective) -> String? {
+        func reason(forModule name: String?) -> String? {
+            name.map { skippedNamedModules[$0] } ?? skippedCurrentModule
+        }
+        func reason(for execute: WASTExecute) -> String? {
+            switch execute {
+            case .invoke(let invoke): return reason(forModule: invoke.module)
+            case .get(let module, _): return reason(forModule: module)
+            default: return nil
+            }
+        }
+        switch directive {
+        case .moduleInstance(_, let module):
+            return module.flatMap { skippedNamedModules[$0] }
+        case .invoke(let invoke): return reason(forModule: invoke.module)
+        case .register(_, let moduleId): return reason(forModule: moduleId)
+        case .assertReturn(let execute, _), .assertTrap(let execute, _), .assertException(let execute),
+            .assertFuel(let execute, _), .assertOutOfFuel(let execute, _):
+            return reason(for: execute)
+        case .assertExhaustion(let call, _): return reason(forModule: call.module)
+        default: return nil
+        }
+    }
+
     func instantiate(module: Module, name: String? = nil) throws -> Instance {
         let instance = try module.instantiate(store: store, imports: importsSpace)
         if let name {
@@ -218,12 +301,33 @@ extension WASTRunContext {
                 return .failed("module could not be parsed: \(error)")
             }
 
+            if moduleDirective.isDefinition {
+                lastModuleDefinition = module
+                if let id = moduleDirective.id {
+                    namedModuleDefinitions[id] = module
+                }
+                return .passed
+            }
+
             do {
                 currentInstance = try instantiate(module: module, name: moduleDirective.id)
             } catch {
                 return .failed("module could not be instantiated: \(error)")
             }
 
+            return .passed
+
+        case .moduleInstance(let instanceId, let moduleId):
+            currentInstance = nil
+            let definition = moduleId.map { namedModuleDefinitions[$0] } ?? lastModuleDefinition
+            guard let definition else {
+                return .failed("module definition \(moduleId ?? "") not found")
+            }
+            do {
+                currentInstance = try instantiate(module: definition, name: instanceId)
+            } catch {
+                return .failed("module could not be instantiated: \(error)")
+            }
             return .passed
 
         case .register(let name, let moduleId):
@@ -412,9 +516,14 @@ extension WASTRunContext {
                 case .abstract(.exnRef): return .ref(.exception(nil))
                 case .concrete:
                     throw SpectestError("concrete ref.null is not supported yet")
+                case .abstract(.any), .abstract(.eq), .abstract(.i31), .abstract(.structRef), .abstract(.arrayRef),
+                    .abstract(.noneRef), .abstract(.noExtern), .abstract(.noFunc), .abstract(.noExn):
+                    throw SpectestError("ref.null \(heapType) is not supported yet")
                 }
             case .refExtern(let value): return .ref(.extern(Int(value)))
             case .refFunc(let value): return .ref(.function(Int(value)))
+            case .refHost:
+                throw SpectestError("ref.host is not supported yet")
             }
         }
         return try function.invoke(args)
@@ -431,6 +540,13 @@ extension WASTRunContext {
 
     static func deriveFeatureSet(rootPath: String) -> WasmFeatureSet {
         var features = WasmFeatureSet.default
+        if rootPath.hasSuffix("testsuite") {
+            // The spec testsuite's top level is Wasm 3.0, which merged these proposals.
+            features.insert(.memory64)
+            features.insert(.tailCall)
+            features.insert(.functionReferences)
+            features.insert(.multiMemory)
+        }
         if rootPath.hasSuffix("memory64") {
             features.insert(.memory64)
         }
@@ -441,14 +557,27 @@ extension WASTRunContext {
             features.remove(.referenceTypes)
             features.insert(.threads)
         }
-        if rootPath.hasSuffix("proposals/exception-handling") {
-            features.insert(.exceptionHandling)
-        }
         if rootPath.hasSuffix("function-references") {
             // Covers the proposal's spec tests and WasmKit's own tests for it; both
             // include `return_call_ref`.
             features.insert(.functionReferences)
             features.insert(.tailCall)
+        }
+        if rootPath.hasSuffix("multi-memory") {
+            features.insert(.multiMemory)
+        }
+        if rootPath.hasSuffix("multi-memory/threads") {
+            // Shared memories at a non-zero index.
+            features.insert(.multiMemory)
+            features.insert(.threads)
+        }
+        if rootPath.hasSuffix("gc") {
+            // WasmKit's own GC tests, which check what the proposal needs on its own.
+            features.insert(.gc)
+        }
+        if rootPath.hasSuffix("wide-arithmetic") {
+            // The proposal's spec tests and WasmKit's own tests for it.
+            features.insert(.wideArithmetic)
         }
         if rootPath.hasSuffix("fuel") {
             // A tail call is one of the ways a guest can run forever, so the fuel suite needs it.

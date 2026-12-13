@@ -9,7 +9,8 @@ import _CWasmKit.InlineCode
 extension Execution {
 
     /// Execute an instruction identified by the opcode.
-    /// Note: This function is only used when using token threading model.
+    /// Note: This function is used by the token-threaded run loop, and by the
+    /// debugger to run a single instruction under either threading model.
     @inline(__always)
     mutating func doExecute(_ opcode: OpcodeID, sp: inout Sp, pc: inout Pc, md: inout Md, ms: inout Ms) throws -> CodeSlot {
         switch opcode {
@@ -20,9 +21,9 @@ extension Execution {
         case 4: return self.execute_globalSetV128(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 5: return try self.execute_call(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 6: return try self.execute_compilingCall(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 7: return try self.execute_internalCall(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 8: return try self.execute_callIndirect(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 9: return try self.execute_resizeFrameHeader(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 7: return self.execute_internalCall(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 8: return try self.execute_internalCallSlow(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 9: return try self.execute_callIndirect(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 10: return try self.execute_returnCall(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 11: return try self.execute_returnCallIndirect(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 12: return try self.execute_unreachable(sp: &sp, pc: &pc, md: &md, ms: &ms)
@@ -440,11 +441,34 @@ extension Execution {
         case 726: return try self.executeToken_i32LoadWithCopy(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 727: return try self.executeToken_consumeFuel(sp: &sp, pc: &pc, md: &md, ms: &ms)
         case 728: return try self.execute_outOfFuelTrap(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 729: return try self.execute_callRef(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 730: return try self.execute_returnCallRef(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 731: return try self.execute_refAsNonNull(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 732: return self.execute_brIfNull(sp: &sp, pc: &pc, md: &md, ms: &ms)
-        case 733: return self.execute_brIfNotNull(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 729: return try self.executeToken_checkEpoch(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 730: return try self.execute_epochDeadlineTrap(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 731: return try self.execute_callRef(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 732: return try self.execute_returnCallRef(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 733: return try self.execute_refAsNonNull(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 734: return self.execute_brIfNull(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 735: return self.execute_brIfNotNull(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 736: return self.execute_selectMemory(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 737: return self.execute_selectSharedMemory(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 738: return self.execute_i64Add128(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 739: return self.execute_i64Sub128(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 740: return self.execute_i64MulWideS(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 741: return self.execute_i64MulWideU(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 742: return self.execute_i64XorShiftImm(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 743: return self.execute_i64XorShiftMulImm(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 744: return self.execute_i32AddImmGlobalSet(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 745: return self.execute_i32GlobalAddSet(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 746: return self.execute_i32GlobalSubSet(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 747: return try self.executeToken_i32AddImmLoad(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 748: return try self.executeToken_i32LoadMemory32(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 749: return self.execute_returnCopy(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 750: return self.execute_returnCopy2(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 751: return try self.execute_compilingCopyCall(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 752: return self.execute_internalCopyCall(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 753: return try self.execute_compilingCopy2Call(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 754: return self.execute_internalCopy2Call(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 755: return self.execute_i64XorShiftReturn(sp: &sp, pc: &pc, md: &md, ms: &ms)
+        case 756: return self.execute_i64XorShiftMulPair(sp: &sp, pc: &pc, md: &md, ms: &ms)
         default: preconditionFailure("Unknown instruction!?")
 
         }
@@ -1254,7 +1278,30 @@ extension Execution {
     @inline(__always)
     mutating func executeToken_consumeFuel(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.ConsumeFuelOperand.load(from: &pc.pointee)
-        if let trap = consumeFuel(immediate: immediate) { try trap.raise() }
+        if let trap = consumeFuel(immediate: immediate, sp: sp.pointee, pc: pc.pointee) { try trap.raise() }
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        return next
+    }
+    @inline(__always)
+    mutating func executeToken_checkEpoch(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        if let trap = checkEpoch(sp: sp.pointee, pc: pc.pointee) { try trap.raise() }
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        return next
+    }
+    @inline(__always)
+    mutating func executeToken_i32AddImmLoad(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        let immediate = Instruction.I32AddImmLoadOperand.load(from: &pc.pointee)
+        if let trap = self.memoryLoadAddingImmediate(sp: sp.pointee, md: md.pointee, ms: ms.pointee, immediate: immediate) { try trap.raise() }
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        return next
+    }
+    @inline(__always)
+    mutating func executeToken_i32LoadMemory32(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        let immediate = Instruction.AccMemoryPointerResultOperand.load(from: &pc.pointee)
+        if let trap = self.memoryLoad32(sp: sp.pointee, md: md.pointee, ms: ms.pointee, immediate: immediate) { try trap.raise() }
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -1318,10 +1365,17 @@ extension Execution {
         return next
     }
     @_silgen_name("wasmkit_execute_internalCall") @inline(__always)
-    mutating func execute_internalCall(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+    mutating func execute_internalCall(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
         let immediate = Instruction.CallOperand.load(from: &pc.pointee)
         let next: CodeSlot
-        (pc.pointee, next) = try self.internalCall(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
+        (pc.pointee, next) = self.internalCall(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_internalCallSlow") @inline(__always)
+    mutating func execute_internalCallSlow(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        let immediate = Instruction.CallOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = try self.internalCallSlow(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
         return next
     }
     @_silgen_name("wasmkit_execute_callIndirect") @inline(__always)
@@ -1329,14 +1383,6 @@ extension Execution {
         let immediate = Instruction.CallIndirectOperand.load(from: &pc.pointee)
         let next: CodeSlot
         (pc.pointee, next) = try self.callIndirect(sp: &sp.pointee, pc: pc.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
-        return next
-    }
-    @_silgen_name("wasmkit_execute_resizeFrameHeader") @inline(__always)
-    mutating func execute_resizeFrameHeader(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
-        let immediate = Instruction.ResizeFrameHeaderOperand.load(from: &pc.pointee)
-        try self.resizeFrameHeader(sp: &sp.pointee, immediate: immediate)
-        let next = pc.pointee.pointee
-        pc.pointee = pc.pointee.advanced(by: 1)
         return next
     }
     @_silgen_name("wasmkit_execute_returnCall") @inline(__always)
@@ -1601,7 +1647,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_memoryGrow") @inline(__always)
     mutating func execute_memoryGrow(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.MemoryGrowOperand.load(from: &pc.pointee)
-        try self.memoryGrow(sp: sp.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
+        try self.memoryGrow(sp: sp.pointee, pc: pc.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -1609,7 +1655,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_memoryInit") @inline(__always)
     mutating func execute_memoryInit(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.MemoryInitOperand.load(from: &pc.pointee)
-        try self.memoryInit(sp: sp.pointee, immediate: immediate)
+        try self.memoryInit(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -1625,7 +1671,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_memoryCopy") @inline(__always)
     mutating func execute_memoryCopy(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.MemoryCopyOperand.load(from: &pc.pointee)
-        try self.memoryCopy(sp: sp.pointee, immediate: immediate)
+        try self.memoryCopy(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -1633,7 +1679,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_memoryFill") @inline(__always)
     mutating func execute_memoryFill(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.MemoryFillOperand.load(from: &pc.pointee)
-        try self.memoryFill(sp: sp.pointee, immediate: immediate)
+        try self.memoryFill(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -2825,7 +2871,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_tableGrow") @inline(__always)
     mutating func execute_tableGrow(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.TableGrowOperand.load(from: &pc.pointee)
-        try self.tableGrow(sp: sp.pointee, immediate: immediate)
+        try self.tableGrow(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -2833,7 +2879,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_tableFill") @inline(__always)
     mutating func execute_tableFill(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.TableFillOperand.load(from: &pc.pointee)
-        try self.tableFill(sp: sp.pointee, immediate: immediate)
+        try self.tableFill(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -2841,7 +2887,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_tableCopy") @inline(__always)
     mutating func execute_tableCopy(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.TableCopyOperand.load(from: &pc.pointee)
-        try self.tableCopy(sp: sp.pointee, immediate: immediate)
+        try self.tableCopy(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -2849,7 +2895,7 @@ extension Execution {
     @_silgen_name("wasmkit_execute_tableInit") @inline(__always)
     mutating func execute_tableInit(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let immediate = Instruction.TableInitOperand.load(from: &pc.pointee)
-        try self.tableInit(sp: sp.pointee, immediate: immediate)
+        try self.tableInit(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
         return next
@@ -7144,13 +7190,26 @@ extension Execution {
         let immediate = Instruction.ConsumeFuelOperand.load(from: &pc.pointee)
         let next = pc.pointee.pointee
         pc.pointee = pc.pointee.advanced(by: 1)
-        if let trap = consumeFuel(immediate: immediate) { return trap.directThreadedHeadSlot }
+        if let trap = consumeFuel(immediate: immediate, sp: sp.pointee, pc: pc.pointee) { return trap.directThreadedHeadSlot }
         return next
     }
     @_silgen_name("wasmkit_execute_outOfFuelTrap") @inline(__always)
     mutating func execute_outOfFuelTrap(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
         let next: CodeSlot
         (pc.pointee, next) = try self.outOfFuelTrap(sp: sp.pointee, pc: pc.pointee)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_checkEpoch") @inline(__always)
+    mutating func execute_checkEpoch(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        if let trap = checkEpoch(sp: sp.pointee, pc: pc.pointee) { return trap.directThreadedHeadSlot }
+        return next
+    }
+    @_silgen_name("wasmkit_execute_epochDeadlineTrap") @inline(__always)
+    mutating func execute_epochDeadlineTrap(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        let next: CodeSlot
+        (pc.pointee, next) = try self.epochDeadlineTrap(sp: sp.pointee, pc: pc.pointee)
         return next
     }
     @_silgen_name("wasmkit_execute_callRef") @inline(__always)
@@ -7187,6 +7246,180 @@ extension Execution {
         let immediate = Instruction.BrIfOperand.load(from: &pc.pointee)
         let next: CodeSlot
         (pc.pointee, next) = self.brIfNotNull(sp: sp.pointee, pc: pc.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_selectMemory") @inline(__always)
+    mutating func execute_selectMemory(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.SelectMemoryOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.selectMemory(sp: sp.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_selectSharedMemory") @inline(__always)
+    mutating func execute_selectSharedMemory(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.SelectSharedMemoryOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.selectSharedMemory(sp: sp.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64Add128") @inline(__always)
+    mutating func execute_i64Add128(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.Binary128Operand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i64Add128(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64Sub128") @inline(__always)
+    mutating func execute_i64Sub128(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.Binary128Operand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i64Sub128(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64MulWideS") @inline(__always)
+    mutating func execute_i64MulWideS(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.MulWideOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i64MulWideS(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64MulWideU") @inline(__always)
+    mutating func execute_i64MulWideU(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.MulWideOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i64MulWideU(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64XorShiftImm") @inline(__always)
+    mutating func execute_i64XorShiftImm(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I64XorShiftImmOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        let input = sp.pointee[i64: immediate.input]
+sp.pointee[i64: immediate.result] = input ^ (input &>> UInt64(immediate.shift))
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64XorShiftMulImm") @inline(__always)
+    mutating func execute_i64XorShiftMulImm(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I64XorShiftMulImmOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        let input = sp.pointee[i64: immediate.input]
+let mixed = input ^ (input &>> UInt64(immediate.shift))
+sp.pointee[i64: immediate.result] = mixed &* sp.pointee[i64: immediate.multiplier]
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i32AddImmGlobalSet") @inline(__always)
+    mutating func execute_i32AddImmGlobalSet(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I32AddImmGlobalSetOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i32AddImmGlobalSet(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i32GlobalAddSet") @inline(__always)
+    mutating func execute_i32GlobalAddSet(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I32GlobalAddSetOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i32GlobalAddSet(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i32GlobalSubSet") @inline(__always)
+    mutating func execute_i32GlobalSubSet(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I32GlobalAddSetOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        self.i32GlobalSubSet(sp: sp.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i32AddImmLoad") @inline(__always)
+    mutating func execute_i32AddImmLoad(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I32AddImmLoadOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        if let trap = self.memoryLoadAddingImmediate(sp: sp.pointee, md: md.pointee, ms: ms.pointee, immediate: immediate) { return trap.directThreadedHeadSlot }
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i32LoadMemory32") @inline(__always)
+    mutating func execute_i32LoadMemory32(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.AccMemoryPointerResultOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        if let trap = self.memoryLoad32(sp: sp.pointee, md: md.pointee, ms: ms.pointee, immediate: immediate) { return trap.directThreadedHeadSlot }
+        return next
+    }
+    @_silgen_name("wasmkit_execute_returnCopy") @inline(__always)
+    mutating func execute_returnCopy(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.CopyStackOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = self.returnCopy(sp: &sp.pointee, pc: pc.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_returnCopy2") @inline(__always)
+    mutating func execute_returnCopy2(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.CopyStack2Operand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = self.returnCopy2(sp: &sp.pointee, pc: pc.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_compilingCopyCall") @inline(__always)
+    mutating func execute_compilingCopyCall(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        let immediate = Instruction.CopyCallOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = try self.compilingCopyCall(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_internalCopyCall") @inline(__always)
+    mutating func execute_internalCopyCall(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.CopyCallOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = self.internalCopyCall(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_compilingCopy2Call") @inline(__always)
+    mutating func execute_compilingCopy2Call(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) throws -> CodeSlot {
+        let immediate = Instruction.Copy2CallOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = try self.compilingCopy2Call(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_internalCopy2Call") @inline(__always)
+    mutating func execute_internalCopy2Call(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.Copy2CallOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = self.internalCopy2Call(sp: &sp.pointee, pc: pc.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64XorShiftReturn") @inline(__always)
+    mutating func execute_i64XorShiftReturn(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I64XorShiftReturnOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = self.i64XorShiftReturn(sp: &sp.pointee, pc: pc.pointee, md: &md.pointee, ms: &ms.pointee, immediate: immediate)
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i64XorShiftMulPair") @inline(__always)
+    mutating func execute_i64XorShiftMulPair(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>) -> CodeSlot {
+        let immediate = Instruction.I64XorShiftMulPairOperand.load(from: &pc.pointee)
+        let next = pc.pointee.pointee
+        pc.pointee = pc.pointee.advanced(by: 1)
+        let input = sp.pointee[i64: immediate.input]
+let first = (input ^ (input &>> UInt64(immediate.shift0))) &* sp.pointee[i64: immediate.multiplier0]
+sp.pointee[i64: immediate.intermediate] = first
+sp.pointee[i64: immediate.result] = (first ^ (first &>> UInt64(immediate.shift1))) &* sp.pointee[i64: immediate.multiplier1]
+        return next
+    }
+    @_silgen_name("wasmkit_execute_i32AddImmBrIf") @inline(__always)
+    mutating func execute_i32AddImmBrIf(sp: UnsafeMutablePointer<Sp>, pc: UnsafeMutablePointer<Pc>, md: UnsafeMutablePointer<Md>, ms: UnsafeMutablePointer<Ms>, ireg: UnsafeMutablePointer<UInt64>) -> CodeSlot {
+        let immediate = Instruction.I32AddImmBrIfOperand.load(from: &pc.pointee)
+        let next: CodeSlot
+        (pc.pointee, next) = self.i32AddImmBrIf(sp: sp.pointee, pc: pc.pointee, ireg: &ireg.pointee, immediate: immediate)
         return next
     }
 }
@@ -7269,6 +7502,19 @@ extension Instruction {
             fatalError("Direct threading is not supported on this platform")
             #else
             return CodeSlot(wasmkit_tc_exec_handlers.728)
+            #endif
+        }
+        /// The direct-threaded head slot of the `epochDeadlineTrap` pseudo-instruction.
+        ///
+        /// Reads one element of the handler table directly: going through
+        /// `handler` would copy the whole table into a stack temporary and
+        /// leave the reading handler with a stack-protector prologue.
+        @inline(__always)
+        static var epochDeadlineTrapHeadSlot: CodeSlot {
+            #if !(arch(i386) || arch(x86_64) || arch(arm) || arch(arm64) || arch(arm64_32))
+            fatalError("Direct threading is not supported on this platform")
+            #else
+            return CodeSlot(wasmkit_tc_exec_handlers.730)
             #endif
         }
 }
