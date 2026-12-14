@@ -122,6 +122,7 @@ struct RegularFileEntry: FdWASIFile {
     let fd: FileDescriptor
     let accessMode: FileAccessMode
     var isEmulatedTerminal = false
+    var allowsPermissionChanges = false
 
     func fileType() throws -> WASIAbi.FileType {
         if isEmulatedTerminal { return .CHARACTER_DEVICE }

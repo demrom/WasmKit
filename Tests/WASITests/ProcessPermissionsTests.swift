@@ -1,0 +1,357 @@
+#if (os(macOS) || os(iOS)) && FileSystem
+    import Darwin
+    import Foundation
+    import Testing
+
+    @_spi(WASIPlatform) import WASI
+    import WasmTypes
+
+    @Suite struct ProcessPermissionsTests {
+        private func permissions(_ url: URL) throws -> mode_t {
+            var attributes = stat()
+            try #require(stat(url.path, &attributes) == 0)
+            return attributes.st_mode & 0o7777
+        }
+
+        private func openGuestFile(_ path: String, in bridge: WASIBridgeToHost, rights: WASIAbi.Rights) throws -> UInt32 {
+            let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
+                capabilities: [.fileSystem], stubUnlinked: false)
+            let open = try #require(functions["path_open"])
+            let memory = TestSupport.TestGuestMemory()
+            memory.write(Array(path.utf8), at: 0)
+            try #require(
+                open.implementation(
+                    memory,
+                    [
+                        .i32(3), .i32(0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(0),
+                        .i64(rights.rawValue), .i64(0), .i32(0), .i32(64),
+                    ]) == [.i32(0)])
+            return memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+        }
+
+        @Test func changesDirectoryPermissionsBeneathGuestRoot() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let keys = root.appendingPathComponent("private-keys-v1.d")
+            try fm.createDirectory(at: keys, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            try #require(chmod(keys.path, 0o755) == 0)
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 50, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                try #require(permissions(keys) == 0o755)
+                try bridge.setProcessPermissions(directory: 50, path: "private-keys-v1.d", mode: 0o700)
+                #expect(try permissions(keys) == 0o700)
+                try #require(chmod(root.path, 0o755) == 0)
+                try #require(permissions(root) == 0o755)
+                try bridge.setProcessPermissions(at: 50, mode: 0o700)
+                #expect(try permissions(root) == 0o700)
+            }
+        }
+
+        @Test(arguments: [mode_t(0o1777), 0o4644, 0o2644])
+        func refusesToClearSpecialBits(mode: mode_t) throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let target = root.appendingPathComponent("target")
+            let directory = mode == 0o1777
+            if directory {
+                try fm.createDirectory(at: target, withIntermediateDirectories: false)
+            } else {
+                try Data().write(to: target)
+            }
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                let slot = try openGuestFile("target", in: bridge, rights: directory ? .FD_READ : .FD_WRITE)
+                for byPath in [true, false] {
+                    try #require(chmod(target.path, mode) == 0)
+                    try #require(permissions(target) == mode)
+                    #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                        if byPath {
+                            try bridge.setProcessPermissions(directory: 3, path: "target", mode: 0o700)
+                        } else {
+                            try bridge.setProcessPermissions(at: slot, mode: 0o700)
+                        }
+                    }
+                    #expect(try permissions(target) == mode)
+                }
+            }
+        }
+
+        #if os(macOS)
+            @Test func rejectsTerminalWithoutAcquiringIt() async {
+                guard #available(macOS 26, *) else { return }
+                await #expect(processExitsWith: .success) {
+                    var master: CInt = -1
+                    var slave: CInt = -1
+                    var name = [CChar](repeating: 0, count: Int(PATH_MAX))
+                    guard openpty(&master, &slave, &name, nil, nil) == 0 else { exit(1) }
+                    defer {
+                        _ = close(slave)
+                        _ = close(master)
+                    }
+                    // Only a session leader without a controlling terminal can acquire one.
+                    guard setsid() != -1 || getsid(0) == getpid() else { exit(2) }
+                    func detached() -> Bool {
+                        let fd = open("/dev/tty", O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)
+                        if fd < 0 { return errno == ENXIO }
+                        _ = close(fd)
+                        return false
+                    }
+                    guard detached() else { exit(3) }
+                    let path = name.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+                    let target = URL(fileURLWithPath: path)
+                    let fd = open(target.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                    guard fd >= 0 else { exit(4) }
+                    defer { _ = close(fd) }
+                    let bridge = try WASIBridgeToHost(fileSystem: .host())
+                    try bridge.runAndClose { bridge in
+                        try bridge.installExactProcessDescriptors([
+                            .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                        ])
+                        do {
+                            try bridge.setProcessPermissions(directory: 3, path: target.lastPathComponent, mode: 0o600)
+                            exit(5)
+                        } catch WASIAbi.Errno.ENOTSUP {}
+                    }
+                    guard detached() else { exit(6) }
+                }
+            }
+        #endif
+
+        @Test func refusesNamedPipeWithoutChangingPermissions() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fifo = root.appendingPathComponent("fifo")
+            try #require(mkfifo(fifo.path, 0o600) == 0)
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installInheritedProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                try #require(permissions(fifo) == 0o600)
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.setProcessPermissions(directory: 3, path: "fifo", mode: 0o640)
+                }
+                #expect(try permissions(fifo) == 0o600)
+                // A failed chmod must not connect a waiting writer to a transient reader.
+                let started = DispatchSemaphore(value: 0)
+                let finished = DispatchGroup()
+                DispatchQueue.global().async(group: finished) {
+                    started.signal()
+                    let writer = open(fifo.path, O_WRONLY | O_CLOEXEC)
+                    if writer >= 0 { _ = close(writer) }
+                }
+                try #require(started.wait(timeout: .now() + 5) == .success)
+                #expect(finished.wait(timeout: .now() + 0.05) == .timedOut)
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.setProcessPermissions(directory: 3, path: "fifo", mode: 0o640)
+                }
+                #expect(finished.wait(timeout: .now() + 0.1) == .timedOut)
+                // Release the waiting writer and keep a reader for the guest open.
+                let reader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+                try #require(reader >= 0)
+                defer { _ = close(reader) }
+                try #require(finished.wait(timeout: .now() + 5) == .success)
+                let slot = try openGuestFile("fifo", in: bridge, rights: .FD_WRITE)
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.setProcessPermissions(at: slot, mode: 0o640)
+                }
+                #expect(try permissions(fifo) == 0o600)
+            }
+        }
+
+        @Test func changesTheOpenFileAfterRename() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let file = root.appendingPathComponent("key")
+            let moved = root.appendingPathComponent("moved")
+            try Data().write(to: file)
+            try #require(chmod(file.path, 0o644) == 0)
+            let fd = open(file.path, O_RDWR | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                let directory = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                try #require(directory >= 0)
+                defer { _ = close(directory) }
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: directory, slot: 3, closeOnExec: false, kind: .directory(preopen: ".")),
+                    .init(descriptor: fd, slot: 51, closeOnExec: false, kind: .file, guestAccess: .write),
+                    .init(descriptor: fd, slot: 52, closeOnExec: false, kind: .file, guestAccess: .read),
+                ])
+                let writable = try openGuestFile("key", in: bridge, rights: .FD_WRITE)
+                let readable = try openGuestFile("key", in: bridge, rights: .FD_READ)
+                try bridge.duplicateProcessDescriptor(writable, to: 53)
+                try fm.moveItem(at: file, to: moved)
+                try Data().write(to: file)
+                try #require(chmod(file.path, 0o644) == 0)
+                try #require(permissions(moved) == 0o644)
+                for slot in [readable, 52, 51] {
+                    #expect(throws: WASIAbi.Errno.EBADF) {
+                        try bridge.setProcessPermissions(at: slot, mode: 0o600)
+                    }
+                    #expect(try permissions(moved) == 0o644)
+                }
+                try bridge.setProcessPermissions(at: writable, mode: 0o640)
+                #expect(try permissions(moved) == 0o640)
+                let child = try WASIBridgeToHost(fileSystem: .host())
+                try child.runAndClose { child in
+                    try bridge.withExactProcessDescriptors { try child.installExactProcessDescriptors($0) }
+                    try child.setProcessPermissions(at: 53, mode: 0o600)
+                }
+                #expect(try permissions(moved) == 0o600)
+                #expect(try permissions(file) == 0o644)
+            }
+        }
+
+        @Test func borrowedOutputDoesNotGrantPermissionChanges() throws {
+            let fm = FileManager.default
+            let file = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try Data().write(to: file)
+            defer { try? fm.removeItem(at: file) }
+            try #require(chmod(file.path, 0o644) == 0)
+            let fd = open(file.path, O_RDWR | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host().withStdio(stdin: fd, stdout: fd, stderr: fd))
+            func checkOutput(_ bridge: WASIBridgeToHost) throws {
+                for slot: UInt32 in [1, 50] {
+                    try #require(permissions(file) == 0o644)
+                    #expect(throws: WASIAbi.Errno.EBADF) {
+                        try bridge.setProcessPermissions(at: slot, mode: 0o600)
+                    }
+                    #expect(try permissions(file) == 0o644)
+                }
+            }
+            try bridge.runAndClose { bridge in
+                try bridge.installInheritedProcessDescriptors([], confinePaths: true)
+                try bridge.duplicateProcessDescriptor(1, to: 50)
+                try checkOutput(bridge)
+                let child = try WASIBridgeToHost(fileSystem: .host())
+                try child.runAndClose { child in
+                    try bridge.withExactProcessDescriptors { entries in
+                        // A fork can transport only the public fields of each record.
+                        try child.installExactProcessDescriptors(
+                            entries.map {
+                                .init(
+                                    descriptor: $0.descriptor, slot: $0.slot, closeOnExec: $0.closeOnExec,
+                                    kind: $0.kind, guestAccess: $0.guestAccess)
+                            })
+                    }
+                    try checkOutput(child)
+                }
+            }
+        }
+
+        @Test func legacyPreopenDoesNotGrantPermissionChanges() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            try #require(chmod(root.path, 0o755) == 0)
+            let bridge = try WASIBridgeToHost(fileSystem: .host().withPreopens([.init(guestPath: "/", hostPath: root.path)]))
+            try bridge.runAndClose { bridge in
+                try #require(permissions(root) == 0o755)
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.setProcessPermissions(directory: 3, path: ".", mode: 0o700)
+                }
+                #expect(try permissions(root) == 0o755)
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.setProcessPermissions(at: 3, mode: 0o700)
+                }
+                #expect(try permissions(root) == 0o755)
+            }
+        }
+
+        @Test func rejectedLookupsLeaveBothSidesOfTheGrantUnchanged() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+            let inside = root.appendingPathComponent("inside")
+            let outside = base.appendingPathComponent("outside")
+            for file in [inside, outside] {
+                try Data().write(to: file)
+                try #require(chmod(file.path, 0o644) == 0)
+            }
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("link").path, withDestinationPath: "../outside")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("parent").path, withDestinationPath: "..")
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let file = open(inside.path, O_RDWR | O_CLOEXEC)
+            try #require(file >= 0)
+            defer { _ = close(file) }
+
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [
+                        .init(descriptor: fd, slot: 50, closeOnExec: false, kind: .directory(preopen: ".")),
+                        .init(descriptor: file, slot: 51, closeOnExec: false),
+                    ], workingDirectory: fd)
+                let cwd = UInt32(Int32.max)
+                for (slot, path, error): (UInt32, String, WASIAbi.Errno) in [
+                    (50, "../outside", .EPERM),
+                    (50, outside.path, .EPERM),
+                    (50, "link", .EPERM),
+                    (cwd, "parent/outside", .EPERM),
+                    (50, "inside\0suffix", .EINVAL),
+                    (50, "missing", .ENOENT),
+                    (50, "", .ENOENT),
+                    (51, "inside", .ENOTDIR),
+                    (52, "inside", .EBADF),
+                ] {
+                    try #require(permissions(inside) == 0o644)
+                    try #require(permissions(outside) == 0o644)
+                    #expect(throws: error) {
+                        try bridge.setProcessPermissions(directory: slot, path: path, mode: 0o600)
+                    }
+                    #expect(try permissions(inside) == 0o644)
+                    #expect(try permissions(outside) == 0o644)
+                }
+                #expect(throws: WASIAbi.Errno.EBADF) { try bridge.setProcessPermissions(at: 52, mode: 0o600) }
+                #expect(try permissions(inside) == 0o644)
+                for mode: UInt32 in [0o4600, 0o2600, 0o1600, .max] {
+                    #expect(throws: WASIAbi.Errno.EINVAL) {
+                        try bridge.setProcessPermissions(directory: 50, path: "inside", mode: mode)
+                    }
+                    #expect(try permissions(inside) == 0o644)
+                    #expect(throws: WASIAbi.Errno.EINVAL) { try bridge.setProcessPermissions(at: 51, mode: mode) }
+                    #expect(try permissions(inside) == 0o644)
+                }
+                try bridge.setProcessPermissions(directory: cwd, path: "inside", mode: 0o600)
+                #expect(try permissions(inside) == 0o600)
+                #expect(try permissions(outside) == 0o644)
+            }
+        }
+    }
+#endif
