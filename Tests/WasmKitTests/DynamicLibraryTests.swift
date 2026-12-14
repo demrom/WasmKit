@@ -67,16 +67,21 @@ import WAT
         #expect(throws: (any Error).self) { try parent.captureIndexedForkStore(imageSHA256: digest) }
         #expect(throws: (any Error).self) { try parent.captureIndexedForkStore(imageSHA256: digest, libraries: [link, link]) }
         let snapshot = try parent.captureIndexedForkStore(imageSHA256: digest, libraries: [link])
-        let decoded = try ForkStoreSnapshot.decode(snapshot.encode(), imageSHA256: digest)
-        let childStore = Store(engine: Engine())
-        let child = try image.restoreIndexedForkStore(decoded, imageSHA256: digest, store: childStore,
-            imports: imports(childStore) { calls += 1 }
-        ) {
-            [try library.link(to: $0, memoryBase: 16, tableBase: link.tableBase)]
+        var snapshots = [try ForkStoreSnapshot.decode(snapshot.encode(), imageSHA256: digest)]
+        #if (os(macOS) || os(iOS)) && !$Embedded
+        snapshots.append(try frozenSnapshot(snapshot.encode(), digest: digest))
+        #endif
+        for decoded in snapshots {
+            let childStore = Store(engine: Engine())
+            let child = try image.restoreIndexedForkStore(decoded, imageSHA256: digest, store: childStore,
+                imports: imports(childStore) { calls += 1 }
+            ) {
+                [try library.link(to: $0, memoryBase: 16, tableBase: link.tableBase)]
+            }
+            #expect(calls == 1)
+            #expect(try child.exports[function: "call"]?.invoke() == [.i32(42)])
+            #expect(try child.exports[function: "invoke"]?.invoke([.i32(function)]) == [.i32(43)])
         }
-        #expect(calls == 1)
-        #expect(try child.exports[function: "call"]?.invoke() == [.i32(42)])
-        #expect(try child.exports[function: "invoke"]?.invoke([.i32(function)]) == [.i32(43)])
         #expect(try parent.exports[function: "call"]?.invoke() == [.i32(42)])
     }
 
