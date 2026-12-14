@@ -103,9 +103,15 @@ public struct DynamicLibrary {
                 let table = main.exports[table: "__indirect_function_table"]
             else { throw WasmKitError("Unknown dynamic library function") }
             return try table.handle.withValue { target in
+                // The live table also contains addresses restored from a fork snapshot.
+                let reference = Reference.function(from: function.handle)
+                let address = TableEntity.rawValue(reference)
                 let index = target.elements.count
+                for slot in 1..<max(1, min(index, 65536)) where target.elements[slot] == address {
+                    return UInt32(slot)
+                }
                 guard index > 0, index < 65536,
-                    try target.grow(by: 1, value: .function(from: function.handle), resourceLimiter: main.store.resourceLimiter)
+                    try target.grow(by: 1, value: reference, resourceLimiter: main.store.resourceLimiter)
                 else { throw WasmKitError("Dynamic library function table growth refused") }
                 return UInt32(index)
             }

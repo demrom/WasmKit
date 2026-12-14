@@ -58,7 +58,8 @@ import WAT
         #expect(calls == 1)
         #expect(link.tableBase == 1)
         let function = try link.bind("next")
-        #expect(function == 2)
+        #expect(function == link.tableBase)
+        #expect(try link.bind("next") == function)
         #expect(throws: (any Error).self) { try link.bind("missing") }
         #expect(try parent.exports[function: "call"]?.invoke() == [.i32(8)])
         try parent.exports[function: "update"]?.invoke()
@@ -117,14 +118,21 @@ import WAT
         let link = try library.link(to: parent, memoryBase: 16)
         let function = try link.bind("value")
         #expect(function == 1)
+        for _ in 0..<4 {
+            #expect(try link.bind("value") == function)
+        }
         let digest = [UInt8](repeating: 3, count: 32)
         let snapshot = try parent.captureIndexedForkStore(imageSHA256: digest, libraries: [link])
         let childStore = Store(engine: Engine())
+        var restored: DynamicLibrary.Link?
         let child = try image.restoreIndexedForkStore(snapshot, imageSHA256: digest, store: childStore,
             imports: imports(childStore) {}
         ) {
-            [try library.link(to: $0, memoryBase: 16, tableBase: link.tableBase)]
+            let childLink = try library.link(to: $0, memoryBase: 16, tableBase: link.tableBase)
+            restored = childLink
+            return [childLink]
         }
+        #expect(try restored?.bind("value") == function)
         #expect(try child.exports[function: "invoke"]?.invoke([.i32(function)]) == [.i32(77)])
     }
 
