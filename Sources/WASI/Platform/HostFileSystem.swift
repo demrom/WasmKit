@@ -63,8 +63,7 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
 
         #if os(iOS)
             if dirFd.isSyntheticTTY(path: path) {
-                guard !oflags.contains(.DIRECTORY) else { throw WASIAbi.Errno.ENOTDIR }
-                return .file(RegularFileEntry(fd: hostFd, accessMode: accessMode, isSyntheticTTY: true))
+                return .file(RegularFileEntry(fd: hostFd, accessMode: accessMode, isEmulatedTerminal: true))
             }
         #endif
         do {

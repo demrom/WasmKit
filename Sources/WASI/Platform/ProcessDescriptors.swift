@@ -150,7 +150,8 @@ extension WASIBridgeToHost {
         #if canImport(Darwin)
             try underlying.fdTable.withLock { table in
                 guard !table.isClosed, let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-                guard case .file(let file) = entry, (file as? RegularFileEntry)?.isSyntheticTTY != true,
+                // A raw descriptor has no way to carry the emulated terminal type.
+                guard case .file(let file) = entry, (file as? RegularFileEntry)?.isEmulatedTerminal != true,
                     let descriptor = file.hostFileDescriptor
                 else { throw WASIAbi.Errno.ENOTSUP }
                 return try valueOrErrno { fcntl(descriptor, F_DUPFD_CLOEXEC, 5) }
@@ -259,9 +260,11 @@ extension WASIBridgeToHost {
 
         private static func copyProcessEntry(_ entry: FdEntry) throws -> FdEntry {
             switch entry {
-            case .file(let file as FdWASIFile) where (file as? RegularFileEntry)?.isSyntheticTTY != true:
+            case .file(let file as FdWASIFile):
                 let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
-                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode))
+                let terminal = (file as? RegularFileEntry)?.isEmulatedTerminal ?? false
+                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode,
+                                              isEmulatedTerminal: terminal))
             case .directory(let directory as DirEntry):
                 let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
                 // The open directory is duplicated, not its preopen name.
@@ -344,7 +347,8 @@ extension WASIBridgeToHost {
                         let guestAccess: FileAccessMode?
                         switch entry {
                         case .file(let file as FdWASIFile) where exact || file is RegularFileEntry:
-                            guard (file as? RegularFileEntry)?.isSyntheticTTY != true else { throw WASIAbi.Errno.ENOTSUP }
+                            // A snapshot restores a generic file and would lose the guest terminal type.
+                            guard (file as? RegularFileEntry)?.isEmulatedTerminal != true else { throw WASIAbi.Errno.ENOTSUP }
                             source = file.fd.rawValue
                             let hostAccess = try Self.transferableFileMode(source, slot: slot, allowStreamSocket: exact)
                             guard exact ? hostAccess.isSuperset(of: file.accessMode) : hostAccess == file.accessMode else {

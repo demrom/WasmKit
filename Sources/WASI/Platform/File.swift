@@ -113,10 +113,12 @@ extension FdWASIFile {
 struct RegularFileEntry: FdWASIFile {
     let fd: FileDescriptor
     let accessMode: FileAccessMode
-    // The legacy iOS /dev/tty path borrows the embedder's synthetic handle.
-    var isSyntheticTTY = false
+    var isEmulatedTerminal = false
 
-    var isBorrowed: Bool { isSyntheticTTY }
+    func fileType() throws -> WASIAbi.FileType {
+        if isEmulatedTerminal { return .CHARACTER_DEVICE }
+        return try WASIAbi.FileType(platformFileType: fd.attributes().fileType)
+    }
 }
 
 extension FdWASIFile {
