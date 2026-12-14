@@ -18,6 +18,12 @@
     import WASILibc
 #endif
 
+#if os(iOS)
+    private let workerGuestWaitReadable = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_guest_wait_readable").map {
+        unsafeBitCast($0, to: (@convention(c) (CInt) -> Void).self)
+    }
+#endif
+
 // MARK: - Internal libc indirections
 
 #if canImport(Glibc) || canImport(Android)
@@ -152,6 +158,9 @@ struct FileDescriptor: Sendable, Hashable {
 
     func read(into buffer: UnsafeMutableRawBufferPointer) throws -> Int {
         guard let base = buffer.baseAddress, buffer.count > 0 else { return 0 }
+        #if os(iOS)
+            workerGuestWaitReadable?(rawValue)
+        #endif
         #if os(Windows)
             return try Int(valueOrErrno { _read(rawValue, base, UInt32(min(buffer.count, Int(Int32.max)))) })
         #elseif canImport(Darwin) || canImport(Glibc) || canImport(Musl) || canImport(Android) || os(WASI)
