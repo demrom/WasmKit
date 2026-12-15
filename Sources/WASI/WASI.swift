@@ -857,8 +857,11 @@ public struct WASIHostModule<M: GuestMemory & SendableMetatype>: Sendable {
 }
 
 final class WASIImplementation: Sendable {
-    private let args: [String]
-    private let environment: [String: String]
+    private struct ImageInputs {
+        let arguments: [String]
+        let environment: [String]
+    }
+    nonisolated(unsafe) private var imageInputs: PlatformMutex<ImageInputs>
     private let wallClock: WallClock
     private let monotonicClock: MonotonicClock
     // `var` because the single-threaded PlatformMutex fallback mutates in
@@ -876,14 +879,17 @@ final class WASIImplementation: Sendable {
         monotonicClock: MonotonicClock,
         randomGenerator: RandomBufferGenerator
     ) throws {
-        self.args = args
-        self.environment = environment
+        self.imageInputs = PlatformMutex(ImageInputs(arguments: args, environment: environment.map { "\($0.key)=\($0.value)" }))
         self.fileSystem = fileSystem
 
         self.fdTable = PlatformMutex(FdTable())
         self.wallClock = wallClock
         self.monotonicClock = monotonicClock
         self.randomGenerator = PlatformMutex(randomGenerator)
+    }
+
+    func replaceImageInputs(arguments: [String], environment: [String]) {
+        imageInputs.withLock { $0 = ImageInputs(arguments: arguments, environment: environment) }
     }
 
     /// Closes all owned file descriptors (skipping borrowed ones like stdio).
@@ -895,13 +901,7 @@ final class WASIImplementation: Sendable {
     /// exist or ENOTDIR if it exists but isn't a directory.
     /// a-Shell: keep that function, but make sure all directories opened are stored in the fdTable.
     private func directoryEntry(fd: WASIAbi.Fd) throws -> any WASIDir {
-        guard let entry = fdTable.withLock({ $0[fd] }) else {
-            throw WASIAbi.Errno.EBADF
-        }
-        guard case .directory(let dirEntry) = entry else {
-            throw WASIAbi.Errno.ENOTDIR
-        }
-        return dirEntry
+        try fdTable.withLock { try $0.pathDirectory(fd: fd) }
     }
 
     /// Reads command-line argument data.
@@ -913,7 +913,8 @@ final class WASIImplementation: Sendable {
         argvBuffer: UnsafeGuestPointer<UInt8>,
         memory: M
     ) throws {
-        try writeStrings(args, pointers: argv, buffer: argvBuffer, memory: memory)
+        let arguments = imageInputs.withLock { $0.arguments }
+        try writeStrings(arguments, pointers: argv, buffer: argvBuffer, memory: memory)
     }
 
     /// Writes each string, null-terminated, one after another into `buffer`,
@@ -941,6 +942,7 @@ final class WASIImplementation: Sendable {
     /// Return command-line argument data sizes.
     /// - Returns: Tuple of number of arguments and required buffer size
     func args_sizes_get() -> (WASIAbi.Size, WASIAbi.Size) {
+        let args = imageInputs.withLock { $0.arguments }
         let bufferSize = args.reduce(0) {
             // `utf8CString` returns null-terminated bytes and WASI also expect it
             $0 + $1.utf8CString.count
@@ -950,17 +952,15 @@ final class WASIImplementation: Sendable {
 
     /// Read environment variable data.
     func environ_get<M: GuestMemory>(environ: UnsafeGuestPointer<UnsafeGuestPointer<UInt8>>, environBuffer: UnsafeGuestPointer<UInt8>, memory: M) throws {
-        let strings = environment.map { key, value in "\(key)=\(value)" }
+        let strings = imageInputs.withLock { $0.environment }
         try writeStrings(strings, pointers: environ, buffer: environBuffer, memory: memory)
     }
 
     /// Return environment variable data sizes.
     /// - Returns: Tuple of number of environment variables and required buffer size
     func environ_sizes_get() -> (WASIAbi.Size, WASIAbi.Size) {
-        let bufferSize = environment.reduce(0) {
-            // `utf8CString` returns null-terminated bytes and WASI also expect it
-            $0 + $1.key.utf8CString.count /* = */ + 1 + $1.value.utf8CString.count
-        }
+        let environment = imageInputs.withLock { $0.environment }
+        let bufferSize = environment.reduce(0) { $0 + $1.utf8.count + 1 }
         return (WASIAbi.Size(environment.count), WASIAbi.Size(bufferSize))
     }
 
@@ -1048,7 +1048,13 @@ final class WASIImplementation: Sendable {
     /// Get the attributes of a file descriptor.
     /// - Parameter fileDescriptor: File descriptor to get attribute.
     func fd_fdstat_get(fileDescriptor: UInt32) throws -> WASIAbi.FdStat {
-        let entry = fdTable.withLock { table in table[fileDescriptor] }
+        let entry: FdEntry? = try fdTable.withLock { table in
+            // wasi-libc probes the cwd selector before opening relative paths.
+            if fileDescriptor == FdTable.processCwdSelector, table.processWorkingDirectory != nil {
+                return .directory(try table.pathDirectory(fd: fileDescriptor))
+            }
+            return table[fileDescriptor]
+        }
         #if os(iOS)
         // Only borrowed stdio uses the session's legacy slot-based TTY check.
         // An opened terminal gets its type and access mode from its own entry.
@@ -1118,18 +1124,18 @@ final class WASIImplementation: Sendable {
     /// Return the attributes of an open file.
     func fd_filestat_get(fd: WASIAbi.Fd) throws -> WASIAbi.Filestat {
         #if os(iOS)
-        // iOS: make descriptors 0,1,2 look like a TTY
-        // TODO: check whether it's actually the TTY, nor something redirected.
-        // And HOW? xz -dcf < testFile.xz > outputFile
-        if (ios_isatty(Int32(fd)) != 0) {
+        // A guest fd can have the same number as an unrelated host terminal fd.
+        let (rawFd, terminal) = try fdTable.withLock { table -> (Int32, Bool) in
+            let rawFd = try table.fileDescriptor(fd: fd)
+            let file = table[fd]?.asFile()
+            let terminal = (file as? RegularFileEntry)?.isEmulatedTerminal == true
+                || (file is StdioFileEntry && ios_isatty(rawFd) != 0)
+            return (rawFd, terminal)
+        }
+        if terminal {
             return WASIAbi.Filestat(forStdio: true)
         }
-        // iOS, not a TTY:
-        // a-Shell: call fstat directly, convert into fileStat structure
-        // TODO: change this with Swift 6.4 / Xcode 27
-        let rawFd = try fdTable.withLock { table -> Int32 in
-            return try table.fileDescriptor(fd: fd)
-        }
+        // TODO: use descriptor attributes with Swift 6.4 / Xcode 27.
         var fd_stat = stat()
         let returnValue = fstat(rawFd, &fd_stat);
         if (returnValue == 0) {
@@ -1594,11 +1600,11 @@ final class WASIImplementation: Sendable {
     ) throws -> WASIAbi.Fd {
         try fdTable.withLock { table in
             NSLog("%@", "WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
-            var base = table[dirFd]
+            var legacyDirectory: (any WASIDir)?
             #if os(iOS)
-                // Legacy nnn uses Darwin AT_FDCWD for directories and its terminfo file.
-                // Only a live, unrestricted host root permits ambient cwd access.
-                if dirFd == UInt32(bitPattern: AT_FDCWD), base == nil,
+                // Old nnn uses Darwin AT_FDCWD for directories and terminfo.
+                // Keep exact grants and the process cwd selector on their usual path.
+                if dirFd == UInt32(bitPattern: AT_FDCWD), table[dirFd] == nil,
                     oflags.isEmpty || oflags == .DIRECTORY, !fsRightsBase.contains(.FD_WRITE),
                     !table.usesDirectoryGrants, table.processWorkingDirectory == nil,
                     table.slots.contains(where: { slot in
@@ -1606,12 +1612,10 @@ final class WASIImplementation: Sendable {
                         return directory.isHostRoot && !directory.confinesPaths
                     })
                 {
-                    base = .directory(DirEntry(preopenPath: nil, fd: FileDescriptor(rawValue: AT_FDCWD)))
+                    legacyDirectory = DirEntry(preopenPath: nil, fd: FileDescriptor(rawValue: AT_FDCWD))
                 }
             #endif
-            guard case .directory(let dirEntry) = base else {
-                throw WASIAbi.Errno.ENOTDIR
-            }
+            let dirEntry: any WASIDir = try legacyDirectory ?? table.pathDirectory(fd: dirFd)
             guard table.hasCapacity else {
                 NSLog("WK path_open: table has no capacity")
                 throw WASIAbi.Errno.ENFILE

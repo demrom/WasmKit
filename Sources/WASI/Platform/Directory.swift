@@ -3,6 +3,11 @@ import WasmTypes
 
 #if os(iOS)
     import Darwin
+
+    private typealias OpenWorkerNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
+    private let openWorkerNullDevice = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_null_device").map {
+        unsafeBitCast($0, to: OpenWorkerNullDevice.self)
+    }
 #endif
 
 struct DirEntry {
@@ -80,6 +85,21 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
+            // Exact workers can ask their broker for the fixed null device, not /dev.
+            // Shell write redirections use create/truncate or append; these flags
+            // do not affect this device and are not passed to the broker.
+            let nullOpenFlags: WASIAbi.Oflags = accessMode.contains(.write) ? [.CREAT, .TRUNC] : []
+            let nullFdFlags: WASIAbi.Fdflags = accessMode.contains(.write) ? [.APPEND] : []
+            if confinesPaths, preopenPath == "/", (path == "dev/null" || path == "/dev/null"),
+                oflags.isSubset(of: nullOpenFlags), fdflags.isSubset(of: nullFdFlags), let openWorkerNullDevice
+            {
+                let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
+                var opened: CInt = -1
+                let error = openWorkerNullDevice(access, &opened)
+                if error != 0 { throw _wasiError(fromErrno: error) }
+                guard opened >= 0 else { throw WASIAbi.Errno.EIO }
+                return FileDescriptor(rawValue: opened)
+            }
             if !confinesPaths {
                 if isSyntheticTTY(path: path) {
                     if oflags.contains(.DIRECTORY) { throw WASIAbi.Errno.ENOTDIR }
@@ -92,7 +112,13 @@ extension DirEntry: WASIDir, FdWASIEntry {
                     let commandTTY = dlsym(global, "ios_getCommandTTY").map {
                         unsafeBitCast($0, to: SessionTTY.self)()
                     } ?? -1
-                    var tty = commandTTY
+                    let splitInput = dlsym(global, "ios_getSplitCommandTTYInput").map {
+                        unsafeBitCast($0, to: SessionTTY.self)()
+                    } ?? -1
+                    // The cooked input relay owns the raw socket's read side.
+                    // A single guest descriptor cannot represent both streams.
+                    if splitInput >= 0, mode == .readWrite { throw WASIAbi.Errno.ENOTSUP }
+                    var tty = splitInput >= 0 && mode == .readOnly ? splitInput : commandTTY
                     if tty < 0, mode == .readOnly, let symbol = dlsym(global, "ios_gettty") {
                         tty = unsafeBitCast(symbol, to: SessionTTY.self)()
                     }

@@ -74,7 +74,10 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
             if actualFileType.isDirectory {
                 return .directory(DirEntry(preopenPath: nil, fd: hostFd, confinesPaths: dirFd.confinesPaths))
             }
-            return .file(RegularFileEntry(fd: hostFd, accessMode: accessMode))
+            return .file(
+                RegularFileEntry(
+                    fd: hostFd, accessMode: accessMode,
+                    allowsPermissionChanges: dirFd.confinesPaths && accessMode.contains(.write)))
         } catch {
             throw CleanupFailure.preserving(error, cleanup: hostFd.close)
         }

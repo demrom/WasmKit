@@ -303,11 +303,11 @@ func probe() throws -> UInt32 {
                     } catch WASIAbi.Errno.EBUSY {}
                 }
                 let status = try run(bridge, module: module)
-                try check(status == (path == "/" ? 0 : UInt32(WASIAbi.Errno.ENOTDIR.rawValue)))
+                try check(status == (path == "/" ? 0 : UInt32(WASIAbi.Errno.EBADF.rawValue)))
             }
             let exact = try WASIBridgeToHost(fileSystem: .host())
             try exact.installExactProcessDescriptors([], workingDirectory: held)
-            try check(try run(exact, module: module) == UInt32(WASIAbi.Errno.ENOTDIR.rawValue))
+            try check(try run(exact, module: module) == UInt32(WASIAbi.Errno.EBADF.rawValue))
             print("legacy cwd requires a live host root")
             return 0
         }
