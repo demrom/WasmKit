@@ -54,6 +54,8 @@
                     let prestat = try #require(functions["fd_prestat_dir_name"])
                     let close = try #require(functions["fd_close"])
                     let read = try #require(functions["fd_read"])
+                    let fdstat = try #require(functions["fd_fdstat_get"])
+                    let stat = try #require(functions["path_filestat_get"])
                     let memory = TestSupport.TestGuestMemory()
                     let badFD: [Value] = [.i32(UInt32(WASIAbi.Errno.EBADF.rawValue))]
                     #expect(try child.processDescriptorFlags(0, value: -1) == 1)
@@ -66,21 +68,43 @@
                     #expect(try read.implementation(memory, [.i32(9), .i32(0), .i32(1), .i32(8)]) == [.i32(0)])
                     #expect(memory.read(count: 1, at: 32) == Array("b".utf8))
                     #expect(try prestat.implementation(memory, [.i32(4), .i32(0), .i32(1)]) == badFD)
+                    let selector = WASIBridgeToHost.processRootSelector
                     if rootSlot == 4 {
+                        #expect(try fdstat.implementation(memory, [.i32(selector), .i32(64)]) == badFD)
+                        memory.write(Array("file".utf8), at: 0)
+                        #expect(try stat.implementation(memory, [.i32(selector), .i32(0), .i32(0), .i32(4), .i32(64)]) == badFD)
                         #expect(throws: WASIAbi.Errno.ENOTDIR) {
                             try child.changeProcessDirectory(directory: 4, path: ".")
                         }
                     } else {
                         try #require(prestat.implementation(memory, [.i32(rootSlot), .i32(0), .i32(1)]) == badFD)
                         #expect(try close.implementation(memory, [.i32(rootSlot)]) == badFD)
+                        #expect(try read.implementation(memory, [.i32(rootSlot), .i32(0), .i32(1), .i32(8)]) == badFD)
                         let renumber = try #require(functions["fd_renumber"])
                         #expect(try renumber.implementation(memory, [.i32(4), .i32(rootSlot)]) == badFD)
                         #expect(throws: WASIAbi.Errno.EBADF) { try child.duplicateProcessDescriptor(4, to: rootSlot) }
                         #expect(throws: WASIAbi.Errno.EBADF) { try child.processDescriptorFlags(rootSlot, value: 1) }
+                        for directory in [rootSlot, UInt32(Int32.max)] {
+                            try #require(fdstat.implementation(memory, [.i32(directory), .i32(64)]) == [.i32(0)])
+                            let info = try WASIAbi.FdStat.readFromGuest(.init(offset: 64), in: memory)
+                            #expect(info.fsFileType == .DIRECTORY)
+                            #expect(info.fsFlags.isEmpty)
+                            #expect(info.fsRightsBase == .DIRECTORY_BASE_RIGHTS)
+                            #expect(info.fsRightsInheriting == .DIRECTORY_INHERITING_RIGHTS)
+                        }
                         try child.changeProcessDirectory(directory: rootSlot, path: ".")
-                        let stat = try #require(functions["path_filestat_get"])
                         memory.write(Array("file".utf8), at: 0)
                         #expect(try stat.implementation(memory, [.i32(rootSlot), .i32(0), .i32(0), .i32(4), .i32(64)]) == [.i32(0)])
+                        let open = try #require(functions["path_open"])
+                        try #require(
+                            open.implementation(
+                                memory,
+                                [
+                                    .i32(rootSlot), .i32(0), .i32(0), .i32(4), .i32(0), .i64(WASIAbi.Rights.FD_READ.rawValue),
+                                    .i64(0), .i32(0), .i32(64),
+                                ]) == [.i32(0)])
+                        let opened = memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+                        #expect(try close.implementation(memory, [.i32(opened)]) == [.i32(0)])
                         for path in ["..", "escape"] {
                             #expect(throws: WASIAbi.Errno.EPERM) {
                                 try child.changeProcessDirectory(directory: rootSlot, path: path)
