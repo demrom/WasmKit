@@ -20,6 +20,8 @@ extension WASIBridgeToHost {
         public let kind: Kind
         /// Optional guest read/write mode; it may only narrow the native mode.
         public let guestAccess: FileAccessMode?
+        // Raw descriptor records carry I/O access only. Swift snapshots preserve this grant.
+        fileprivate var allowsPermissionChanges = false
 
         public init(descriptor: CInt, slot: UInt32, closeOnExec: Bool, kind: Kind = .file) {
             self.init(descriptor: descriptor, slot: slot, closeOnExec: closeOnExec, kind: kind, guestAccess: nil)
@@ -107,7 +109,10 @@ extension WASIBridgeToHost {
                                 let accessMode = item.guestAccess ?? hostAccess
                                 guard hostAccess.isSuperset(of: accessMode) else { throw WASIAbi.Errno.ENOTSUP }
                                 fd = try valueOrErrno { fcntl(item.descriptor, F_DUPFD_CLOEXEC, 5) }
-                                entry = .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: accessMode))
+                                entry = .file(
+                                    RegularFileEntry(
+                                        fd: FileDescriptor(rawValue: fd), accessMode: accessMode,
+                                        allowsPermissionChanges: item.allowsPermissionChanges))
                             case .directory(let label):
                                 guard item.guestAccess == nil else { throw WASIAbi.Errno.EINVAL }
                                 if let label, label.isEmpty || label.utf8.contains(0) { throw WASIAbi.Errno.EINVAL }
@@ -349,6 +354,85 @@ extension WASIBridgeToHost {
     @_spi(WASIPlatform) public func withProcessExecutable<Result>(
         directory slot: UInt32, path: String, _ body: (CInt) throws -> Result
     ) throws -> Result {
+        #if canImport(Darwin)
+            try withProcessTarget(directory: slot, path: path) { fd in
+                var attributes = stat()
+                try valueOrErrno { Darwin.fstat(fd, &attributes) }
+                guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
+                    throw WASIAbi.Errno.EACCES
+                }
+                return try body(fd)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Set only the low nine POSIX permission bits on a regular file or directory.
+    /// Refuse sticky, setuid or setgid bits observed by fstat. The caller must
+    /// serialize concurrent mode changes between fstat and fchmod.
+    /// Requires a confined descriptor table and a relative path beneath a guest
+    /// directory or the retained cwd (UInt32(Int32.max)). Lookup opens the target
+    /// for reading and requires macOS 26 or iOS 26 with FileSystem enabled.
+    @_spi(WASIPlatform) public func setProcessPermissions(directory slot: UInt32, path: String, mode: UInt32) throws {
+        #if canImport(Darwin)
+            // Installing directory grants permanently disables ambient lookup.
+            guard underlying.fdTable.withLock({ $0.usesDirectoryGrants }) else { throw WASIAbi.Errno.ENOTSUP }
+            guard mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
+            try withProcessTarget(directory: slot, path: path, changingPermissions: true) { fd in
+                try Self.setPermissions(fd, mode: mode)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Set the low nine POSIX permission bits on a confined guest directory
+    /// or a regular file opened for writing by the guest. Reconstructing a file
+    /// from a raw descriptor does not grant permission changes.
+    /// Refuse sticky, setuid or setgid bits observed by fstat. The caller must
+    /// serialize concurrent mode changes between fstat and fchmod.
+    @_spi(WASIPlatform) public func setProcessPermissions(at slot: UInt32, mode: UInt32) throws {
+        #if canImport(Darwin)
+            guard mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
+            try withDescriptorTransfer {
+                let fd = try underlying.fdTable.withLock { table in
+                    guard !table.isClosed, let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                    guard table.usesDirectoryGrants else { throw WASIAbi.Errno.ENOTSUP }
+                    let source: FileDescriptor
+                    switch entry {
+                    case .file(let file as RegularFileEntry):
+                        guard !file.isEmulatedTerminal else { throw WASIAbi.Errno.ENOTSUP }
+                        guard file.allowsPermissionChanges, file.accessMode.contains(.write) else { throw WASIAbi.Errno.EBADF }
+                        source = file.fd
+                    case .file(is StdioFileEntry): throw WASIAbi.Errno.EBADF
+                    case .directory(let directory as DirEntry): source = directory.fd
+                    default: throw WASIAbi.Errno.ENOTSUP
+                    }
+                    return try valueOrErrno { fcntl(source.rawValue, F_DUPFD_CLOEXEC, 5) }
+                }
+                defer { _ = Darwin.close(fd) }
+                try Self.setPermissions(fd, mode: mode)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    #if canImport(Darwin)
+        private static func setPermissions(_ fd: CInt, mode: UInt32) throws {
+            let current = try fileMode(fd)
+            let type = current & S_IFMT
+            guard type == S_IFREG || type == S_IFDIR else { throw WASIAbi.Errno.ENOTSUP }
+            // fchmod replaces the entire mode, including bits the guest cannot set.
+            guard current & (S_ISUID | S_ISGID | S_ISVTX) == 0 else { throw WASIAbi.Errno.ENOTSUP }
+            try valueOrErrno { Darwin.fchmod(fd, mode_t(mode)) }
+        }
+    #endif
+
+    private func withProcessTarget<Result>(
+        directory slot: UInt32, path: String, changingPermissions: Bool = false, _ body: (CInt) throws -> Result
+    ) throws -> Result {
         #if (os(macOS) || os(iOS)) && FileSystem
             // Older kernels do not guarantee that openat enforces this flag.
             guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
@@ -358,19 +442,31 @@ extension WASIBridgeToHost {
             return try withDescriptorTransfer {
                 let directory = try duplicateProcessDirectory(at: slot)
                 defer { _ = Darwin.close(directory) }
+                // A failed permission change must not open a FIFO and wake a writer.
+                // Recheck the opened descriptor below because names can be replaced.
+                var target = stat()
+                if changingPermissions {
+                    guard Darwin.fstatat(directory, path, &target, AT_RESOLVE_BENEATH) == 0 else {
+                        let error = errno
+                        if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
+                        throw try WASIAbi.Errno(platformErrno: error)
+                    }
+                    let type = target.st_mode & S_IFMT
+                    guard type == S_IFREG || type == S_IFDIR else { throw WASIAbi.Errno.ENOTSUP }
+                }
                 // Resolve in one kernel lookup: the process may be allowed to
                 // search an intermediate directory without permission to read it.
-                let fd = Darwin.openat(directory, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_RESOLVE_BENEATH)
+                let fd = Darwin.openat(directory, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | O_RESOLVE_BENEATH)
                 guard fd >= 0 else {
                     let error = errno
                     if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
                     throw try WASIAbi.Errno(platformErrno: error)
                 }
                 defer { _ = Darwin.close(fd) }
-                var attributes = stat()
-                try valueOrErrno { Darwin.fstat(fd, &attributes) }
-                guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
-                    throw WASIAbi.Errno.EACCES
+                if changingPermissions {
+                    var opened = stat()
+                    try valueOrErrno { Darwin.fstat(fd, &opened) }
+                    guard opened.st_dev == target.st_dev, opened.st_ino == target.st_ino else { throw WASIAbi.Errno.EAGAIN }
                 }
                 return try body(fd)
             }
@@ -413,9 +509,12 @@ extension WASIBridgeToHost {
             switch entry {
             case .file(let file as FdWASIFile):
                 let fd = try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
-                let terminal = (file as? RegularFileEntry)?.isEmulatedTerminal ?? false
-                return .file(RegularFileEntry(fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode,
-                                              isEmulatedTerminal: terminal))
+                let regular = file as? RegularFileEntry
+                return .file(
+                    RegularFileEntry(
+                        fd: FileDescriptor(rawValue: fd), accessMode: file.accessMode,
+                        isEmulatedTerminal: regular?.isEmulatedTerminal ?? false,
+                        allowsPermissionChanges: regular?.allowsPermissionChanges ?? false))
             case .directory(let directory as DirEntry):
                 let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
                 // The open directory is duplicated, not its preopen name.
@@ -520,16 +619,21 @@ extension WASIBridgeToHost {
                         default:
                             throw WASIAbi.Errno.ENOTSUP
                         }
-                        return InheritedDescriptor(
+                        var result = InheritedDescriptor(
                             descriptor: source, slot: slot, closeOnExec: table.closeOnExec.contains(slot),
                             kind: kind, guestAccess: guestAccess)
+                        if let file = entry.asFile() {
+                            result.allowsPermissionChanges = (file as? RegularFileEntry)?.allowsPermissionChanges ?? false
+                        }
+                        return result
                     }
                     for entry in sources {
                         let fd = try valueOrErrno { fcntl(entry.descriptor, F_DUPFD_CLOEXEC, 5) }
-                        copies.append(
-                            InheritedDescriptor(
-                                descriptor: fd, slot: entry.slot, closeOnExec: entry.closeOnExec,
-                                kind: entry.kind, guestAccess: entry.guestAccess))
+                        var copy = InheritedDescriptor(
+                            descriptor: fd, slot: entry.slot, closeOnExec: entry.closeOnExec,
+                            kind: entry.kind, guestAccess: entry.guestAccess)
+                        copy.allowsPermissionChanges = entry.allowsPermissionChanges
+                        copies.append(copy)
                     }
                     if includeWorkingDirectory, let fd = table.processWorkingDirectory {
                         workingDirectory = try valueOrErrno { fcntl(fd.rawValue, F_DUPFD_CLOEXEC, 5) }
@@ -543,10 +647,14 @@ extension WASIBridgeToHost {
     }
 
     #if canImport(Darwin)
-        private static func transferableType(_ fd: CInt) throws -> mode_t {
+        private static func fileMode(_ fd: CInt) throws -> mode_t {
             var attributes = stat()
             try valueOrErrno { Darwin.fstat(fd, &attributes) }
-            return attributes.st_mode & S_IFMT
+            return attributes.st_mode
+        }
+
+        private static func transferableType(_ fd: CInt) throws -> mode_t {
+            try fileMode(fd) & S_IFMT
         }
 
         private static func transferableFileMode(_ fd: CInt, slot: UInt32, allowStreamSocket: Bool) throws -> FileAccessMode {
