@@ -219,6 +219,42 @@
             }
         }
 
+        @Test func distinguishesDirectorySearchDenialFromAnEscape() throws {
+            guard #available(macOS 26, iOS 26, *), geteuid() != 0 else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            let home = root.appendingPathComponent("home")
+            try fm.createDirectory(at: home, withIntermediateDirectories: true)
+            defer {
+                _ = chmod(home.path, 0o700)
+                try? fm.removeItem(at: base)
+            }
+            try Data().write(to: home.appendingPathComponent("key"))
+            try Data().write(to: base.appendingPathComponent("outside"))
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let selector = WASIBridgeToHost.processRootSelector
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [.init(descriptor: fd, slot: selector, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    workingDirectory: fd)
+                try bridge.setProcessPermissions(directory: selector, path: "home", mode: 0)
+                for directory in [selector, UInt32(Int32.max)] {
+                    for symlinkFollow in [true, false] {
+                        #expect(throws: WASIAbi.Errno.EACCES) {
+                            try bridge.processStat(directory: directory, path: "home/key", symlinkFollow: symlinkFollow)
+                        }
+                        #expect(throws: WASIAbi.Errno.EPERM) {
+                            try bridge.processStat(directory: directory, path: "../outside", symlinkFollow: symlinkFollow)
+                        }
+                    }
+                }
+            }
+        }
+
         @Test(arguments: [mode_t(0o1777), 0o4644, 0o2644])
         func refusesToClearSpecialBits(mode: mode_t) throws {
             guard #available(macOS 26, iOS 26, *) else { return }
