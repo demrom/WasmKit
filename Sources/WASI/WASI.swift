@@ -1600,7 +1600,22 @@ final class WASIImplementation: Sendable {
     ) throws -> WASIAbi.Fd {
         try fdTable.withLock { table in
             NSLog("%@", "WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
-            let dirEntry = try table.pathDirectory(fd: dirFd)
+            var legacyDirectory: (any WASIDir)?
+            #if os(iOS)
+                // Old nnn uses Darwin AT_FDCWD for directories and terminfo.
+                // Keep exact grants and the process cwd selector on their usual path.
+                if dirFd == UInt32(bitPattern: AT_FDCWD), table[dirFd] == nil,
+                    oflags.isEmpty || oflags == .DIRECTORY, !fsRightsBase.contains(.FD_WRITE),
+                    !table.usesDirectoryGrants, table.processWorkingDirectory == nil,
+                    table.slots.contains(where: { slot in
+                        guard case .directory(let directory as DirEntry) = table[slot] else { return false }
+                        return directory.isHostRoot && !directory.confinesPaths
+                    })
+                {
+                    legacyDirectory = DirEntry(preopenPath: nil, fd: FileDescriptor(rawValue: AT_FDCWD))
+                }
+            #endif
+            let dirEntry: any WASIDir = try legacyDirectory ?? table.pathDirectory(fd: dirFd)
             guard table.hasCapacity else {
                 NSLog("WK path_open: table has no capacity")
                 throw WASIAbi.Errno.ENFILE
