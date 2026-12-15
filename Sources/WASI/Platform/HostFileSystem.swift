@@ -28,7 +28,7 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
             throw CleanupFailure.preserving(error, cleanup: fd.close)
         }
 
-        return DirEntry(preopenPath: guestPath, fd: fd)
+        return DirEntry(preopenPath: guestPath, fd: fd, isHostRoot: guestPath == "/" && hostPath == "/")
     }
 
     func openAt(
