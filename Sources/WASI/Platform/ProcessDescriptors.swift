@@ -482,6 +482,8 @@ extension WASIBridgeToHost {
     /// umask may further restrict a newly created file.
     /// On iOS, a confined `/` grant may route `dev/null` write redirections to
     /// the brokered null device. Create, truncate and append have no effect on that device.
+    /// The table stays unlocked during the native open. Deferred pthread cancellation
+    /// resumes after descriptor cleanup, so a blocking FIFO still needs a peer.
     @_spi(WASIPlatform) public func openProcessFile(
         directory slot: UInt32, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
         fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, mode: UInt32
@@ -497,16 +499,14 @@ extension WASIBridgeToHost {
                 let entry = try HostFileSystem.openFile(
                     in: directory, path: path, oflags: oflags, accessMode: accessMode,
                     fdflags: fdflags, symlinkFollow: symlinkFollow, processCreationPermissions: permissions)
-                return try withDescriptorTransfer {
-                    do {
-                        return try underlying.fdTable.withLock { table in
-                            guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                            // push rechecks capacity after the unlocked open.
-                            return try table.push(entry)
-                        }
-                    } catch {
-                        throw CleanupFailure.preserving(error, cleanup: entry.asEntry().close)
+                do {
+                    return try underlying.fdTable.withLock { table in
+                        guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                        // push rechecks capacity after the unlocked open.
+                        return try table.push(entry)
                     }
+                } catch {
+                    throw CleanupFailure.preserving(error, cleanup: entry.asEntry().close)
                 }
             }
         #else
@@ -533,17 +533,20 @@ extension WASIBridgeToHost {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0), mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
-            let directory = try underlying.fdTable.withLock { table in
-                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                guard table.usesDirectoryGrants, let directory = try table.pathDirectory(fd: slot) as? DirEntry,
-                    directory.confinesPaths
-                else { throw WASIAbi.Errno.ENOTSUP }
-                guard !needsSlot || table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
-                let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
-                return DirEntry(preopenPath: directory.preopenPath, fd: FileDescriptor(rawValue: fd), confinesPaths: true)
+            // Own the duplicate across an unlocked native lookup, including cancellation points.
+            return try withDescriptorTransfer {
+                let directory = try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    guard table.usesDirectoryGrants, let directory = try table.pathDirectory(fd: slot) as? DirEntry,
+                        directory.confinesPaths
+                    else { throw WASIAbi.Errno.ENOTSUP }
+                    guard !needsSlot || table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                    let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                    return DirEntry(preopenPath: directory.preopenPath, fd: FileDescriptor(rawValue: fd), confinesPaths: true)
+                }
+                defer { try? directory.fd.close() }
+                return try body(directory, .init(rawValue: CInt(mode)))
             }
-            defer { withDescriptorTransfer { try? directory.fd.close() } }
-            return try body(directory, .init(rawValue: CInt(mode)))
         }
     #endif
 

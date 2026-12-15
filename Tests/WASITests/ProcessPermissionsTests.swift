@@ -214,6 +214,24 @@
             }
         }
 
+        private func requireWaitingThread(_ port: mach_port_t) throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            var waiting = false
+            repeat {
+                var info = thread_basic_info()
+                var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+                let status = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+                    }
+                }
+                try #require(status == KERN_SUCCESS)
+                waiting = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
+                if !waiting { Thread.sleep(forTimeInterval: 0.001) }
+            } while !waiting && ContinuousClock.now < deadline
+            try #require(waiting)
+        }
+
         @Test func closingTheTableDoesNotWaitForFIFOOpen() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default
@@ -270,21 +288,7 @@
             }
             try #require(started.wait(timeout: .now() + 5) == .success)
             let port = openerPort.withLock { $0 }
-            let deadline = ContinuousClock.now + .seconds(5)
-            var waiting = false
-            repeat {
-                var info = thread_basic_info()
-                var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
-                let status = withUnsafeMutablePointer(to: &info) {
-                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                        thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
-                    }
-                }
-                try #require(status == KERN_SUCCESS)
-                waiting = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
-                if !waiting { Thread.sleep(forTimeInterval: 0.001) }
-            } while !waiting && ContinuousClock.now < deadline
-            try #require(waiting)
+            try requireWaitingThread(port)
 
             closeBridge()
             closeStarted = true
@@ -300,6 +304,98 @@
             let result = try #require(openResult.withLock { $0 })
             #expect(throws: WASIAbi.Errno.EBADF) { try result.get() }
         }
+
+        #if os(macOS)
+            @Test func pendingCancellationClosesTheFIFOOpenDirectory() throws {
+                guard #available(macOS 26, *) else { return }
+                let fm = FileManager.default
+                let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let root = fixture.appendingPathComponent("root")
+                let moved = fixture.appendingPathComponent("renamed")
+                try fm.createDirectory(at: root, withIntermediateDirectories: true)
+                defer { try? fm.removeItem(at: fixture) }
+                try #require(mkfifo(root.appendingPathComponent("fifo").path, 0o600) == 0)
+                let bridge = try WASIBridgeToHost(fileSystem: .host())
+                do {
+                    let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+                    try #require(fd >= 0)
+                    defer { _ = close(fd) }
+                    try bridge.installExactProcessDescriptors([
+                        .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+                    ])
+                }
+
+                try fm.moveItem(at: root, to: moved)
+                try fm.createDirectory(at: root, withIntermediateDirectories: false)
+                let fifo = moved.appendingPathComponent("fifo")
+                let nativeRoot = try TestSupport.realPath(moved.path)
+                let nativeFIFO = try TestSupport.realPath(fifo.path)
+                var handle: pthread_t?
+                try #require(
+                    pthread_create(
+                        &handle, nil,
+                        { data in
+                            let bridge = Unmanaged<WASIBridgeToHost>.fromOpaque(data).takeUnretainedValue()
+                            _ = try? bridge.openProcessFile(
+                                directory: 3, path: "fifo", oflags: .CREAT, accessMode: .read,
+                                fdflags: [], symlinkFollow: true, mode: 0o600)
+                            pthread_testcancel()
+                            return nil
+                        }, Unmanaged.passUnretained(bridge).toOpaque()) == 0)
+                let thread = try #require(handle)
+                let port = pthread_mach_thread_np(thread)
+                let address = UInt(bitPattern: thread)
+                let joined = DispatchGroup()
+                let result = Mutex<(code: CInt, canceled: Bool)?>(nil)
+                func joinThread() {
+                    DispatchQueue.global().async(group: joined) {
+                        withExtendedLifetime(bridge) {
+                            var value: UnsafeMutableRawPointer?
+                            let code = pthread_join(pthread_t(bitPattern: address)!, &value)
+                            // The entry point returns nil on its normal return path.
+                            result.withLock { $0 = (code, value != nil) }
+                        }
+                    }
+                }
+
+                let closed = DispatchGroup()
+                var joinStarted = false
+                var writer: CInt = -1
+                defer {
+                    if !joinStarted { joinThread() }
+                    if writer < 0, joined.wait(timeout: .now()) == .timedOut {
+                        writer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+                    }
+                    if joined.wait(timeout: .now() + 5) == .success { try? bridge.close() }
+                    _ = closed.wait(timeout: .now() + 5)
+                    if writer >= 0 { _ = close(writer) }
+                }
+                try requireWaitingThread(port)
+                try #require(pthread_cancel(thread) == 0)
+                joinThread()
+                joinStarted = true
+                // Closing before pairing also exercises cleanup of an uninstalled FIFO descriptor.
+                let closeError = Mutex<(any Error)?>(nil)
+                DispatchQueue.global().async(group: closed) {
+                    do { try bridge.close() } catch { closeError.withLock { $0 = error } }
+                }
+                try #require(closed.wait(timeout: .now() + 5) == .success)
+                try #require(closeError.withLock { $0 == nil })
+                writer = open(fifo.path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+                #expect(writer >= 0)
+                try #require(joined.wait(timeout: .now() + 5) == .success)
+                let outcome = try #require(result.withLock { $0 })
+                #expect(outcome.code == 0)
+                #expect(outcome.canceled)
+                if writer >= 0 {
+                    _ = close(writer)
+                    writer = -1
+                }
+                let remaining = try TestSupport.openDescriptorPaths()
+                #expect(!remaining.contains(nativeRoot))
+                #expect(!remaining.contains(nativeFIFO))
+            }
+        #endif
 
         @Test func changesDirectoryPermissionsBeneathGuestRoot() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
