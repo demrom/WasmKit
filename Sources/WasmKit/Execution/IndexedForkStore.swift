@@ -164,12 +164,12 @@ extension Instance {
     /// Capture after the guest has unwound. There must be no concurrent use of
     /// the parent store. The caller has verified the indexed module profile.
     @_spi(WASIPlatform)
-    public func captureIndexedForkStore(imageSHA256: [UInt8]) throws -> ForkStoreSnapshot {
+    public func captureIndexedForkStore(imageSHA256: [UInt8], libraries: [DynamicLibrary.Link] = []) throws -> ForkStoreSnapshot {
         guard imageSHA256.count == 32 else { throw WasmKitError("Invalid indexed fork image identity") }
-        let (memory, globals) = try indexedForkResources()
+        let (memory, globals, functions) = try indexedForkResources(libraries)
         guard memory.byteCount <= forkMemoryBudget else { throw WasmKitError("Indexed fork memory exceeds 32 MiB") }
         var functionIndex: [Int: Int] = [:]
-        for (index, function) in handle.functions.enumerated() {
+        for (index, function) in functions.enumerated() {
             // Rebinding an ambiguous aliased import to the wrong child index
             // is worse than refusing that reference. Never send bitPattern.
             let key = function.bitPattern
@@ -212,7 +212,9 @@ extension Instance {
         )
     }
 
-    fileprivate func indexedForkResources() throws -> (Memory, [Global]) {
+    // Side modules share the main memory and table. Assign stable indices
+    // only to their definitions, never to imported aliases of main functions.
+    fileprivate func indexedForkResources(_ libraries: [DynamicLibrary.Link]) throws -> (Memory, [Global], [InternalFunction]) {
         guard let memory = exports[memory: indexedForkMemory], memory == exports[memory: "memory"],
             handle.memories.count == 1, !memory.type.shared, !memory.type.isMemory64,
             handle.functions.count <= forkIndexBudget, handle.tables.count <= forkIndexBudget,
@@ -220,10 +222,26 @@ extension Instance {
             handle.dataSegments.count <= forkIndexBudget, handle.elementSegments.count <= forkIndexBudget,
             handle.tables.allSatisfy({ $0.withValue { $0.tableType.elementType == .funcRef && !$0.tableType.limits.isMemory64 } })
         else { throw WasmKitError("Unsupported indexed fork store shape") }
-        let globals = handle.globals.enumerated().compactMap { index, global in
+        var globals = handle.globals.enumerated().compactMap { index, global in
             handle.globalTypes[index].mutability == .variable ? Global(handle: global, allocator: store.allocator) : nil
         }
-        return (memory, globals)
+        var functions = Array(handle.functions)
+        var seen = Set<InternalInstance>()
+        var sharedGlobals = Set(handle.globals)
+        for link in libraries {
+            let other = link.instance.handle
+            guard link.main.store === store, link.main.handle == handle, seen.insert(other).inserted,
+                other.functions.count - link.importedFunctions <= forkIndexBudget - functions.count,
+                other.globals.count <= forkIndexBudget - globals.count
+            else { throw WasmKitError("Invalid linked library in indexed fork") }
+            functions.append(contentsOf: other.functions.dropFirst(link.importedFunctions))
+            for (index, global) in other.globals.enumerated() where other.globalTypes[index].mutability == .variable {
+                if sharedGlobals.insert(global).inserted {
+                    globals.append(Global(handle: global, allocator: store.allocator))
+                }
+            }
+        }
+        return (memory, globals, functions)
     }
 }
 
@@ -232,7 +250,8 @@ extension Module {
     /// instance parked before either its normal entry or deferred core start.
     @_spi(WASIPlatform)
     public func restoreIndexedForkStore(_ snapshot: ForkStoreSnapshot, imageSHA256: [UInt8],
-        store: Store, imports: Imports = [:]
+        store: Store, imports: Imports = [:],
+        linkLibraries: (Instance) throws -> [DynamicLibrary.Link] = { _ in [] }
     ) throws -> Instance {
         guard imageSHA256 == snapshot.imageSHA256 else { throw WasmKitError("Indexed fork image identity mismatch") }
         guard start == nil, importsAreFunctionsOnly,
@@ -246,8 +265,8 @@ extension Module {
         else { throw WasmKitError("Unsupported indexed fork image: imported state, implicit start or incompatible resources") }
         let child = try instantiate(store: store, imports: imports)
         try child.handle.withValue { try $0.compileAllFunctions(store: store) }
-        let (memory, globals) = try child.indexedForkResources()
-        guard memory.byteCount <= snapshot.memory.count, globals.count == snapshot.globals.count,
+        guard let memory = child.exports[memory: indexedForkMemory] else { throw WasmKitError("Missing indexed fork memory") }
+        guard memory.byteCount <= snapshot.memory.count,
             child.handle.tables.count == snapshot.tables.count
         else { throw WasmKitError("Indexed fork store shape differs from snapshot") }
         try memory.handle.withValue { target in
@@ -256,6 +275,13 @@ extension Module {
                 _ = try target.grow(by: growth, resourceLimiter: store.resourceLimiter)
                 guard target.byteCount == snapshot.memory.count else { throw WasmKitError("Indexed fork memory growth refused") }
             }
+        }
+        // Active data and element segments initialize during linking. Restore
+        // parent bytes and table references only after all initializers ran.
+        let libraries = try linkLibraries(child)
+        let (_, globals, functions) = try child.indexedForkResources(libraries)
+        guard globals.count == snapshot.globals.count else { throw WasmKitError("Indexed fork global count differs") }
+        try memory.handle.withValue { target in
             if !snapshot.memory.isEmpty { try target.write(offset: 0, bytes: snapshot.memory[...]) }
         }
         for (global, value) in zip(globals, snapshot.globals) { try global.assign(value.value) }
@@ -269,7 +295,8 @@ extension Module {
                 }
                 let refs = try entries.map { index -> Reference in
                     guard let index else { return .function(nil) }
-                    return .function(try child.handle.functions[validating: index].bitPattern)
+                    guard functions.indices.contains(index) else { throw WasmKitError("Invalid indexed fork function") }
+                    return .function(functions[index].bitPattern)
                 }
                 try table.initialize(refs, from: 0, to: 0, count: refs.count)
             }
