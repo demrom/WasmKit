@@ -13,7 +13,9 @@
             return attributes.st_mode & 0o7777
         }
 
-        private func openGuestFile(_ path: String, in bridge: WASIBridgeToHost, rights: WASIAbi.Rights) throws -> UInt32 {
+        private func openGuestFile(
+            _ path: String, in bridge: WASIBridgeToHost, rights: WASIAbi.Rights, flags: WASIAbi.Oflags = []
+        ) throws -> UInt32 {
             let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
                 capabilities: [.fileSystem], stubUnlinked: false)
             let open = try #require(functions["path_open"])
@@ -23,10 +25,116 @@
                 open.implementation(
                     memory,
                     [
-                        .i32(3), .i32(0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(0),
+                        .i32(3), .i32(0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(UInt32(flags.rawValue)),
                         .i64(rights.rawValue), .i64(0), .i32(0), .i32(64),
                     ]) == [.i32(0)])
             return memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+        }
+
+        @Test func snapshotsHeldAndConfinedPathMetadata() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            let cwd = root.appendingPathComponent("cwd")
+            try fm.createDirectory(at: cwd, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+            let file = cwd.appendingPathComponent("key")
+            try Data("original".utf8).write(to: file)
+            try #require(chmod(file.path, 0o600) == 0)
+            let outside = base.appendingPathComponent("outside")
+            try Data().write(to: outside)
+            try fm.createSymbolicLink(atPath: cwd.appendingPathComponent("link").path, withDestinationPath: "key")
+            try fm.createSymbolicLink(atPath: cwd.appendingPathComponent("escape").path, withDestinationPath: "../../outside")
+            try fm.createSymbolicLink(atPath: cwd.appendingPathComponent("up").path, withDestinationPath: "../..")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dir-link").path, withDestinationPath: "cwd")
+            let fileFD = open(file.path, O_RDONLY | O_CLOEXEC)
+            try #require(fileFD >= 0)
+            defer { _ = close(fileFD) }
+            let cwdFD = open(cwd.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(cwdFD >= 0)
+            defer { _ = close(cwdFD) }
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            let rootSelector = WASIBridgeToHost.processRootSelector
+            let cwdSelector = UInt32(Int32.max)
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [
+                        .init(descriptor: cwdFD, slot: 3, closeOnExec: false, kind: .directory(preopen: nil)),
+                        .init(descriptor: fileFD, slot: 5, closeOnExec: false),
+                        .init(descriptor: rootFD, slot: rootSelector, closeOnExec: false, kind: .directory(preopen: "/")),
+                    ], workingDirectory: cwdFD)
+                try fm.moveItem(at: file, to: cwd.appendingPathComponent("saved"))
+                try Data("new".utf8).write(to: file)
+                let held = try bridge.processStat(at: 5)
+                #expect(held.st_mode == S_IFREG | 0o600)
+                #expect(held.st_size == 8)
+                #expect(held.st_uid == geteuid())
+                #expect(try bridge.processStat(at: 3).st_mode & S_IFMT == S_IFDIR)
+                #expect(throws: WASIAbi.Errno.EBADF) { try bridge.processStat(at: rootSelector) }
+
+                let throughLink = try bridge.processStat(directory: cwdSelector, path: "link", symlinkFollow: true)
+                let fromRoot = try bridge.processStat(directory: rootSelector, path: "cwd/key", symlinkFollow: false)
+                #expect(throughLink.st_dev == fromRoot.st_dev && throughLink.st_ino == fromRoot.st_ino)
+                #expect(fromRoot.st_size == 3 && fromRoot.st_ino != held.st_ino)
+                #expect(try bridge.processStat(directory: 3, path: "link", symlinkFollow: false).st_mode & S_IFMT == S_IFLNK)
+                #expect(try bridge.processStat(directory: rootSelector, path: "dir-link/", symlinkFollow: false).st_mode & S_IFMT == S_IFDIR)
+                #expect(try bridge.processStat(directory: cwdSelector, path: "escape", symlinkFollow: false).st_mode & S_IFMT == S_IFLNK)
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: cwdSelector, path: "escape", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.ENOTDIR) { try bridge.processStat(directory: 5, path: ".", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.ENOENT) { try bridge.processStat(directory: 3, path: "", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.EINVAL) { try bridge.processStat(directory: 3, path: "key\0suffix", symlinkFollow: true) }
+                for path in ["../../outside", "up/outside", outside.path] {
+                    #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: 3, path: path, symlinkFollow: false) }
+                }
+
+                let child = try WASIBridgeToHost(fileSystem: .host())
+                try child.runAndClose { child in
+                    try bridge.withExactProcessSnapshot { entries, workingDirectory in
+                        try child.installExactProcessDescriptors(entries, workingDirectory: #require(workingDirectory))
+                    }
+                    let inherited = try child.processStat(at: 5)
+                    #expect(inherited.st_ino == held.st_ino && inherited.st_dev == held.st_dev)
+                    #expect(inherited.st_uid == held.st_uid && inherited.st_gid == held.st_gid && inherited.st_mode == held.st_mode)
+                    let childRoot = try child.processStat(directory: rootSelector, path: "cwd/key", symlinkFollow: true)
+                    #expect(childRoot.st_ino == fromRoot.st_ino && childRoot.st_dev == fromRoot.st_dev)
+                }
+            }
+            let withStdio = try WASIBridgeToHost(fileSystem: .host().withStdio(stdin: fileFD, stdout: fileFD, stderr: fileFD))
+            try withStdio.runAndClose { bridge in
+                let stdin = try bridge.processStat(at: 0)
+                #expect(stdin.st_size == 8)
+                #expect(stdin.st_mode & S_IFMT == S_IFREG)
+            }
+        }
+
+        @Test func confinedCreationKeepsPrivateDefaultModes() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                _ = try openGuestFile("key", in: bridge, rights: .FD_WRITE, flags: [.CREAT, .EXCL])
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
+                    capabilities: [.fileSystem], stubUnlinked: false)
+                let mkdir = try #require(functions["path_create_directory"])
+                let memory = TestSupport.TestGuestMemory()
+                memory.write(Array("keys".utf8), at: 0)
+                try #require(mkdir.implementation(memory, [.i32(3), .i32(0), .i32(4)]) == [.i32(0)])
+                #expect(try permissions(root.appendingPathComponent("key")) == 0o600)
+                #expect(try permissions(root.appendingPathComponent("keys")) == 0o700)
+            }
         }
 
         @Test func changesDirectoryPermissionsBeneathGuestRoot() throws {

@@ -376,8 +376,7 @@ extension WASIBridgeToHost {
     ) throws -> Result {
         #if canImport(Darwin)
             try withProcessTarget(directory: slot, path: path) { fd in
-                var attributes = stat()
-                try valueOrErrno { Darwin.fstat(fd, &attributes) }
+                let attributes = try Self.nativeStat(fd)
                 guard attributes.st_mode & S_IFMT == S_IFREG, attributes.st_mode & 0o111 != 0 else {
                     throw WASIAbi.Errno.EACCES
                 }
@@ -387,6 +386,38 @@ extension WASIBridgeToHost {
             throw WASIAbi.Errno.ENOTSUP
         #endif
     }
+
+    #if canImport(Darwin)
+        /// Read one native metadata snapshot from a guest-owned file or directory,
+        /// including native-backed stdio. The table keeps the descriptor live during fstat.
+        @_spi(WASIPlatform) public func processStat(at slot: UInt32) throws -> Darwin.stat {
+            try underlying.fdTable.withLock { table in
+                guard !table.isClosed, let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
+                guard let native = entry.asEntry() as? FdWASIEntry else { throw WASIAbi.Errno.ENOTSUP }
+                return try Self.nativeStat(native.fd.rawValue)
+            }
+        }
+
+        /// Read one native metadata snapshot beneath a granted directory, the
+        /// retained cwd, or the retained root. Only the final symlink is optional.
+        /// Requires macOS 26 or iOS 26 with FileSystem enabled.
+        @_spi(WASIPlatform) public func processStat(directory slot: UInt32, path: String, symlinkFollow: Bool) throws -> Darwin.stat {
+            #if (os(macOS) || os(iOS)) && FileSystem
+                guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
+                guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+                guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+                guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+                guard underlying.fdTable.withLock({ $0.usesDirectoryGrants }) else { throw WASIAbi.Errno.ENOTSUP }
+                return try withDescriptorTransfer {
+                    let directory = try duplicateProcessDirectory(at: slot)
+                    defer { _ = Darwin.close(directory) }
+                    return try Self.confinedStat(directory: directory, path: path, symlinkFollow: symlinkFollow)
+                }
+            #else
+                throw WASIAbi.Errno.ENOTSUP
+            #endif
+        }
+    #endif
 
     /// Set only the low nine POSIX permission bits on a regular file or directory.
     /// Refuse sticky, setuid or setgid bits observed by fstat. The caller must
@@ -441,7 +472,7 @@ extension WASIBridgeToHost {
 
     #if canImport(Darwin)
         private static func setPermissions(_ fd: CInt, mode: UInt32) throws {
-            let current = try fileMode(fd)
+            let current = try nativeStat(fd).st_mode
             let type = current & S_IFMT
             guard type == S_IFREG || type == S_IFDIR else { throw WASIAbi.Errno.ENOTSUP }
             // fchmod replaces the entire mode, including bits the guest cannot set.
@@ -464,15 +495,14 @@ extension WASIBridgeToHost {
                 defer { _ = Darwin.close(directory) }
                 // A failed permission change must not open a FIFO and wake a writer.
                 // Recheck the opened descriptor below because names can be replaced.
-                var target = stat()
+                let target: stat?
                 if changingPermissions {
-                    guard Darwin.fstatat(directory, path, &target, AT_RESOLVE_BENEATH) == 0 else {
-                        let error = errno
-                        if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
-                        throw try WASIAbi.Errno(platformErrno: error)
-                    }
-                    let type = target.st_mode & S_IFMT
+                    let attributes = try Self.confinedStat(directory: directory, path: path, symlinkFollow: true)
+                    let type = attributes.st_mode & S_IFMT
                     guard type == S_IFREG || type == S_IFDIR else { throw WASIAbi.Errno.ENOTSUP }
+                    target = attributes
+                } else {
+                    target = nil
                 }
                 // Resolve in one kernel lookup: the process may be allowed to
                 // search an intermediate directory without permission to read it.
@@ -483,9 +513,8 @@ extension WASIBridgeToHost {
                     throw try WASIAbi.Errno(platformErrno: error)
                 }
                 defer { _ = Darwin.close(fd) }
-                if changingPermissions {
-                    var opened = stat()
-                    try valueOrErrno { Darwin.fstat(fd, &opened) }
+                if let target {
+                    let opened = try Self.nativeStat(fd)
                     guard opened.st_dev == target.st_dev, opened.st_ino == target.st_ino else { throw WASIAbi.Errno.EAGAIN }
                 }
                 return try body(fd)
@@ -496,6 +525,18 @@ extension WASIBridgeToHost {
     }
 
     #if (os(macOS) || os(iOS)) && FileSystem
+        @available(macOS 26, iOS 26, *)
+        private static func confinedStat(directory: CInt, path: String, symlinkFollow: Bool) throws -> Darwin.stat {
+            var attributes = stat()
+            let flags = AT_RESOLVE_BENEATH | (symlinkFollow ? 0 : AT_SYMLINK_NOFOLLOW)
+            guard Darwin.fstatat(directory, path, &attributes, flags) == 0 else {
+                let error = errno
+                if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
+                throw try WASIAbi.Errno(platformErrno: error)
+            }
+            return attributes
+        }
+
         private func duplicateProcessDirectory(at slot: UInt32) throws -> CInt {
             try underlying.fdTable.withLock { table in
                 guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
@@ -667,14 +708,14 @@ extension WASIBridgeToHost {
     }
 
     #if canImport(Darwin)
-        private static func fileMode(_ fd: CInt) throws -> mode_t {
+        private static func nativeStat(_ fd: CInt) throws -> Darwin.stat {
             var attributes = stat()
             try valueOrErrno { Darwin.fstat(fd, &attributes) }
-            return attributes.st_mode
+            return attributes
         }
 
         private static func transferableType(_ fd: CInt) throws -> mode_t {
-            try fileMode(fd) & S_IFMT
+            try nativeStat(fd).st_mode & S_IFMT
         }
 
         private static func transferableFileMode(_ fd: CInt, slot: UInt32, allowStreamSocket: Bool) throws -> FileAccessMode {
