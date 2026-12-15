@@ -247,6 +247,23 @@ extension WASIBridgeToHost {
         }
     }
 
+    /// Duplicate the current file behind a guest slot for a platform operation.
+    /// The receiver owns the copy and must apply the operation's own capability checks.
+    @_spi(WASIPlatform) public func duplicateProcessFile(at slot: UInt32) throws -> CInt {
+        #if canImport(Darwin)
+            try withDescriptorTransfer {
+                try underlying.fdTable.withLock { table in
+                    guard !table.isClosed, case .file(let file as FdWASIFile) = table[slot] else {
+                        throw WASIAbi.Errno.EBADF
+                    }
+                    return try valueOrErrno { fcntl(file.fd.rawValue, F_DUPFD_CLOEXEC, 0) }
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Whether the guest currently has a retained working directory.
     @_spi(WASIPlatform) public var hasProcessWorkingDirectory: Bool {
         underlying.fdTable.withLock { $0.processWorkingDirectory != nil }
