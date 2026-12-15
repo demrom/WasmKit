@@ -35,7 +35,8 @@ extension DirEntry: WASIDir, FdWASIEntry {
         path: String,
         oflags: WASIAbi.Oflags,
         accessMode: FileAccessMode,
-        fdflags: WASIAbi.Fdflags
+        fdflags: WASIAbi.Fdflags,
+        processCreationPermissions: FileDescriptor.FilePermissions? = nil
     ) throws -> FileDescriptor {
         var options: FileDescriptor.OpenOptions = []
         if !symlinkFollow {
@@ -145,6 +146,13 @@ extension DirEntry: WASIDir, FdWASIEntry {
             }
         #endif
         if confinesPaths { options.insert(.closeOnExec) }
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if let processCreationPermissions {
+                guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
+                if fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
+                return try fd.openBeneath(at: path, mode, options: options, permissions: processCreationPermissions)
+            }
+        #endif
         return try SandboxPrimitives.openAt(
             start: fd, path: GuestPath(path), mode: mode, options: options,
             permissions: .ownerReadWrite
@@ -318,9 +326,13 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func createDirectory(atPath path: String) throws {
+        try createDirectory(atPath: path, permissions: .ownerReadWriteExecute)
+    }
+
+    func createDirectory(atPath path: String, permissions: FileDescriptor.FilePermissions) throws {
         let result = try SandboxPrimitives.openParent(start: fd, path: path)
         try result.withFields { dir, basename in
-            try dir.createDirectory(at: basename, permissions: .ownerReadWriteExecute)
+            try dir.createDirectory(at: basename, permissions: permissions)
         }
     }
 

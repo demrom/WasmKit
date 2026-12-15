@@ -407,6 +407,20 @@ struct FileDescriptor: Sendable, Hashable {
         #endif
     }
 
+    #if (os(macOS) || os(iOS)) && FileSystem
+        @available(macOS 26, iOS 26, *)
+        func openBeneath(at path: String, _ mode: AccessMode, options: OpenOptions, permissions: FilePermissions) throws -> FileDescriptor {
+            let flags = _posixAccessFlags(mode) | _posixOpenFlags(options) | O_RESOLVE_BENEATH | O_NOCTTY
+            let opened = path.withCString { openat(rawValue, $0, flags, _palMode(permissions)) }
+            guard opened >= 0 else {
+                let error = errno
+                if error == ENOTCAPABLE { throw WASIAbi.Errno.EPERM }
+                throw _wasiError(fromErrno: error)
+            }
+            return FileDescriptor(rawValue: opened)
+        }
+    #endif
+
     /// Queries metadata of a path relative to this directory descriptor;
     /// the C equivalent is `fstatat`.
     func attributes(at path: String, options: AtOptions = []) throws -> Attributes {

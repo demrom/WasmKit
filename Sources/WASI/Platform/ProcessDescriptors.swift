@@ -419,6 +419,61 @@ extension WASIBridgeToHost {
         }
     #endif
 
+    /// Atomically create or open a file beneath a granted directory. The caller
+    /// supplies POSIX permission bits after applying the guest umask; the native
+    /// umask may further restrict a newly created file.
+    @_spi(WASIPlatform) public func openProcessFile(
+        directory slot: UInt32, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
+        fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, mode: UInt32
+    ) throws -> UInt32 {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
+            guard oflags.contains(.CREAT), oflags.isSubset(of: [.CREAT, .EXCL, .TRUNC]),
+                !accessMode.isEmpty, accessMode.isSubset(of: [.read, .write]),
+                !oflags.contains(.TRUNC) || accessMode.contains(.write)
+            else { throw WASIAbi.Errno.EINVAL }
+            guard fdflags.isSubset(of: [.APPEND, .NONBLOCK]) else { throw WASIAbi.Errno.ENOTSUP }
+            return try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { table, directory, permissions in
+                guard table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                let entry = try HostFileSystem.openFile(
+                    in: directory, path: path, oflags: oflags, accessMode: accessMode,
+                    fdflags: fdflags, symlinkFollow: symlinkFollow, processCreationPermissions: permissions)
+                return try table.push(entry)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    /// Create a directory beneath a held grant, using effective guest permissions.
+    @_spi(WASIPlatform) public func createProcessDirectory(directory slot: UInt32, path: String, mode: UInt32) throws {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { _, directory, permissions in
+                try directory.createDirectory(atPath: SandboxPrimitives.stripDirSuffix(path), permissions: permissions)
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
+    #if (os(macOS) || os(iOS)) && FileSystem
+        private func withProcessCreationDirectory<Result>(
+            directory slot: UInt32, path: String, mode: UInt32,
+            _ body: (inout FdTable, DirEntry, FileDescriptor.FilePermissions) throws -> Result
+        ) throws -> Result {
+            guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
+            guard !path.utf8.contains(0), mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
+            guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+            return try underlying.fdTable.withLock { table in
+                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                guard table.usesDirectoryGrants, let directory = try table.pathDirectory(fd: slot) as? DirEntry,
+                    directory.confinesPaths
+                else { throw WASIAbi.Errno.ENOTSUP }
+                return try body(&table, directory, .init(rawValue: CInt(mode)))
+            }
+        }
+    #endif
+
     /// Set only the low nine POSIX permission bits on a regular file or directory.
     /// Refuse sticky, setuid or setgid bits observed by fstat. The caller must
     /// serialize concurrent mode changes between fstat and fchmod.

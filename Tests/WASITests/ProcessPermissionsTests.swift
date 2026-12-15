@@ -137,6 +137,62 @@
             }
         }
 
+        @Test func processCreationUsesEffectiveModesWithoutChangingExistingModes() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dangling").path, withDestinationPath: "target")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("escape").path, withDestinationPath: "..")
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+            let selector = WASIBridgeToHost.processRootSelector
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [.init(descriptor: rootFD, slot: selector, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    workingDirectory: rootFD)
+                func create(_ path: String, flags: WASIAbi.Oflags, follow: Bool = true, mode: UInt32 = 0o600) throws -> UInt32 {
+                    try bridge.openProcessFile(
+                        directory: selector, path: path, oflags: flags, accessMode: .write,
+                        fdflags: [.APPEND, .NONBLOCK], symlinkFollow: follow, mode: mode)
+                }
+                let fd = try create("key", flags: [.CREAT, .EXCL], mode: 0o666 & ~0o027)
+                #expect(try bridge.processStat(at: fd).st_mode & 0o7777 == 0o640)
+                let hostCopy = try bridge.duplicateProcessFileDescriptor(at: fd)
+                defer { _ = close(hostCopy) }
+                let status = fcntl(hostCopy, F_GETFL)
+                #expect(status & (O_ACCMODE | O_APPEND | O_NONBLOCK) == O_WRONLY | O_APPEND | O_NONBLOCK)
+                let file = root.appendingPathComponent("key")
+                try Data("before truncation".utf8).write(to: file)
+                let reopened = try create("key", flags: [.CREAT, .TRUNC], mode: 0o400)
+                #expect(try bridge.processStat(at: reopened).st_size == 0)
+                #expect(try permissions(file) == 0o640)
+                #expect(throws: WASIAbi.Errno.EEXIST) { try create("dangling", flags: [.CREAT, .EXCL]) }
+                #expect(throws: WASIAbi.Errno.ELOOP) { try create("dangling", flags: .CREAT, follow: false) }
+                #expect(!fm.fileExists(atPath: root.appendingPathComponent("target").path))
+                _ = try create("dangling", flags: .CREAT)
+                #expect(try permissions(root.appendingPathComponent("target")) == 0o600)
+                #expect(throws: WASIAbi.Errno.EPERM) { try create("escape/outside", flags: .CREAT) }
+                #expect(throws: WASIAbi.Errno.EINVAL) { try create("special", flags: .CREAT, mode: 0o4600) }
+                #expect(throws: WASIAbi.Errno.EINVAL) { try create("directory", flags: [.CREAT, .DIRECTORY]) }
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.openProcessFile(
+                        directory: selector, path: "sync", oflags: .CREAT, accessMode: .write,
+                        fdflags: .SYNC, symlinkFollow: true, mode: 0o600)
+                }
+
+                try bridge.createProcessDirectory(directory: UInt32(Int32.max), path: "keys/", mode: 0o777 & ~0o027)
+                #expect(throws: WASIAbi.Errno.EEXIST) { try bridge.createProcessDirectory(directory: selector, path: "keys", mode: 0o700) }
+                #expect(try permissions(root.appendingPathComponent("keys")) == 0o750)
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.createProcessDirectory(directory: selector, path: "escape/outside", mode: 0o700) }
+                #expect(!fm.fileExists(atPath: base.appendingPathComponent("outside").path))
+            }
+        }
+
         @Test func changesDirectoryPermissionsBeneathGuestRoot() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default

@@ -53,12 +53,22 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
         guard let dirFd = dirFd as? DirEntry else {
             throw WASIAbi.Errno.EBADF
         }
+        return try Self.openFile(
+            in: dirFd, path: path, oflags: oflags, accessMode: accessMode,
+            fdflags: fdflags, symlinkFollow: symlinkFollow)
+    }
+
+    static func openFile(
+        in dirFd: DirEntry, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
+        fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, processCreationPermissions: FileDescriptor.FilePermissions? = nil
+    ) throws -> FdEntry {
         let hostFd = try dirFd.openFile(
             symlinkFollow: symlinkFollow,
             path: path,
             oflags: oflags,
             accessMode: accessMode,
-            fdflags: fdflags
+            fdflags: fdflags,
+            processCreationPermissions: processCreationPermissions
         )
 
         #if os(iOS)
