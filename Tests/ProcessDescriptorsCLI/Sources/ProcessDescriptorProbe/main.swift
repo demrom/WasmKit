@@ -270,6 +270,47 @@ func probe() throws -> UInt32 {
         }
     #endif
     #if os(iOS) && !BASELINE
+        if args.count == 3 && args[1] == "--legacy-cwd" {
+            let module = try parseWasm(filePath: args[2])
+            let manager = FileManager.default
+            let original = manager.currentDirectoryPath
+            let cwd = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try manager.createDirectory(at: cwd, withIntermediateDirectories: false)
+            defer {
+                _ = manager.changeCurrentDirectoryPath(original)
+                try? manager.removeItem(at: cwd)
+            }
+            try Data("C".utf8).write(to: cwd.appendingPathComponent("marker"))
+            try check(manager.changeCurrentDirectoryPath(cwd.path))
+            let held = open(".", O_RDONLY | O_DIRECTORY)
+            try check(held >= 0)
+            defer { _ = close(held) }
+            for path in ["/", NSTemporaryDirectory(), nil] {
+                let fs = WASIBridgeToHost.FileSystemOptions.host().withStdio()
+                let bridge = try WASIBridgeToHost(fileSystem: path.map {
+                    fs.withPreopens([.init(guestPath: "/", hostPath: $0)])
+                } ?? fs)
+                if path == nil {
+                    try bridge.installInheritedProcessDescriptors([], confinePaths: true)
+                } else if path == "/" {
+                    // Neither confinement mechanism can coexist with a legacy preopen.
+                    try expectUnsupported {
+                        try bridge.installInheritedProcessDescriptors([], confinePaths: true)
+                    }
+                    do {
+                        try bridge.installExactProcessDescriptors([], workingDirectory: held)
+                        throw POSIXError(.EIO)
+                    } catch WASIAbi.Errno.EBUSY {}
+                }
+                let status = try run(bridge, module: module)
+                try check(status == (path == "/" ? 0 : UInt32(WASIAbi.Errno.EBADF.rawValue)))
+            }
+            let exact = try WASIBridgeToHost(fileSystem: .host())
+            try exact.installExactProcessDescriptors([], workingDirectory: held)
+            try check(try run(exact, module: module) == UInt32(WASIAbi.Errno.EBADF.rawValue))
+            print("legacy cwd requires a live host root")
+            return 0
+        }
         guard args.count == 3 || args.count == 4 else { throw POSIXError(.EINVAL) }
     #else
         guard args.count == 3 else { throw POSIXError(.EINVAL) }
