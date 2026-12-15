@@ -337,6 +337,19 @@ struct WasmFunctionEntity {
 
     @inline(never)
     mutating func compile(store: StoreRef, code: InternalUncompiledCode) throws -> InstructionSequence {
+        let iseq = try translate(store: store, code: code, allocator: store.value.allocator.iseqAllocator)
+        self.code = .compiled(iseq)
+        return iseq
+    }
+
+    #if !WasmDebuggingSupport
+    func validateForFork(store: StoreRef) throws {
+        guard case .uncompiled(let original) = code else { return }
+        _ = try translate(store: store, code: original, allocator: ISeqAllocator())
+    }
+    #endif
+
+    private func translate(store: StoreRef, code: InternalUncompiledCode, allocator: ISeqAllocator) throws -> InstructionSequence {
         let store = store.value
         let engine = store.engine
         let type = self.type
@@ -344,9 +357,9 @@ struct WasmFunctionEntity {
         // go through `resolveBlockType`. The translator is noncopyable, so this
         // cannot be a throw inside its `init`.
         try engine.resolveType(type).checkFitsInterpreter()
-        let iseq = try code.withValue { code in
+        return try code.withValue { code in
             try InstructionTranslator(
-                allocator: store.allocator.iseqAllocator,
+                allocator: allocator,
                 engineConfiguration: engine.configuration,
                 funcTypeInterner: engine.funcTypeInterner,
                 module: instance,
@@ -357,8 +370,6 @@ struct WasmFunctionEntity {
                 isIntercepting: engine.interceptor != nil
             ).translate(code: code)
         }
-        self.code = .compiled(iseq)
-        return iseq
     }
 }
 
