@@ -1118,18 +1118,18 @@ final class WASIImplementation: Sendable {
     /// Return the attributes of an open file.
     func fd_filestat_get(fd: WASIAbi.Fd) throws -> WASIAbi.Filestat {
         #if os(iOS)
-        // iOS: make descriptors 0,1,2 look like a TTY
-        // TODO: check whether it's actually the TTY, nor something redirected.
-        // And HOW? xz -dcf < testFile.xz > outputFile
-        if (ios_isatty(Int32(fd)) != 0) {
+        // A guest fd can have the same number as an unrelated host terminal fd.
+        let (rawFd, terminal) = try fdTable.withLock { table -> (Int32, Bool) in
+            let rawFd = try table.fileDescriptor(fd: fd)
+            let file = table[fd]?.asFile()
+            let terminal = (file as? RegularFileEntry)?.isEmulatedTerminal == true
+                || (file is StdioFileEntry && ios_isatty(rawFd) != 0)
+            return (rawFd, terminal)
+        }
+        if terminal {
             return WASIAbi.Filestat(forStdio: true)
         }
-        // iOS, not a TTY:
-        // a-Shell: call fstat directly, convert into fileStat structure
-        // TODO: change this with Swift 6.4 / Xcode 27
-        let rawFd = try fdTable.withLock { table -> Int32 in
-            return try table.fileDescriptor(fd: fd)
-        }
+        // TODO: use descriptor attributes with Swift 6.4 / Xcode 27.
         var fd_stat = stat()
         let returnValue = fstat(rawFd, &fd_stat);
         if (returnValue == 0) {
