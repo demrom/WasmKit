@@ -157,6 +157,7 @@ struct FdTable {
     // Installing a held directory permanently disables ambient path fallbacks.
     var usesDirectoryGrants = false
     var processWorkingDirectory: FileDescriptor?
+    var processRootDirectory: FileDescriptor?
 
     init() {
         self.map = [:]
@@ -175,11 +176,15 @@ struct FdTable {
 
     static let processCwdSelector = WASIAbi.Fd(Int32.max)
 
-    /// The live cwd is a path selector, not a guest-owned descriptor slot.
+    /// Process directory selectors are outside the guest descriptor table.
     func pathDirectory(fd: WASIAbi.Fd) throws -> any WASIDir {
         if fd == Self.processCwdSelector {
             guard let cwd = processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
             return DirEntry(preopenPath: nil, fd: cwd, confinesPaths: true)
+        }
+        if fd == WASIBridgeToHost.processRootSelector {
+            guard let root = processRootDirectory else { throw WASIAbi.Errno.EBADF }
+            return DirEntry(preopenPath: "/", fd: root, confinesPaths: true)
         }
         guard let entry = map[fd] else { throw WASIAbi.Errno.EBADF }
         guard case .directory(let directory) = entry else { throw WASIAbi.Errno.ENOTDIR }
@@ -190,7 +195,7 @@ struct FdTable {
 
     /// Whether another descriptor can be installed, i.e. the table is below capacity.
     var hasCapacity: Bool {
-        map.count < WASIAbi.Fd.max
+        map.count < WASIAbi.Fd.max - 1
     }
 
     /// Inserts an entry and returns the corresponding file descriptor
@@ -203,7 +208,7 @@ struct FdTable {
             let fd = self.nextFd
             // Wrapping to find fd again from 0 after overflow
             self.nextFd &+= 1
-            if fd == Self.processCwdSelector || self.map[fd] != nil {
+            if fd == Self.processCwdSelector || fd == WASIBridgeToHost.processRootSelector || self.map[fd] != nil {
                 continue
             }
             self.map[fd] = entry
@@ -215,9 +220,11 @@ struct FdTable {
     mutating func closeAll() throws {
         isClosed = true
         var firstError: (any Error)?
-        if let directory = processWorkingDirectory {
-            processWorkingDirectory = nil
-            do { try directory.close() } catch { firstError = error }
+        let processDirectories = [processWorkingDirectory, processRootDirectory]
+        processWorkingDirectory = nil
+        processRootDirectory = nil
+        for case let directory? in processDirectories {
+            do { try directory.close() } catch { if firstError == nil { firstError = error } }
         }
         for (_, entry) in map {
             let wasiEntry = entry.asEntry()

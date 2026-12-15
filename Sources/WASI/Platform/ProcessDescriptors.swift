@@ -5,6 +5,10 @@
 // The command bridge must mask pthread cancellation through each ownership
 // transfer, including receipt of any returned raw host descriptor.
 extension WASIBridgeToHost {
+    /// Path selector and exact snapshot tag for an independently held process root.
+    /// Install with a directory record labeled `/` and no guest descriptor flags.
+    @_spi(WASIPlatform) public static let processRootSelector = UInt32(Int32.max - 1)
+
     /// An open native description projected into the guest descriptor namespace.
     /// The embedder keeps ownership of the incoming host descriptor.
     @_spi(WASIPlatform) public struct InheritedDescriptor: Sendable {
@@ -48,7 +52,8 @@ extension WASIBridgeToHost {
 
     /// Install a complete snapshot on an empty host-backed bridge configured
     /// without stdio or preopens. Omitted slots stay closed, and even an empty
-    /// snapshot disables legacy ambient path lookup.
+    /// snapshot disables legacy ambient path lookup. A `processRootSelector`
+    /// record grants path access without occupying a guest descriptor slot.
     @_spi(WASIPlatform) public func installExactProcessDescriptors(_ inherited: [InheritedDescriptor]) throws {
         try installProcessDescriptors(inherited, exact: true, workingDirectory: nil)
     }
@@ -89,6 +94,11 @@ extension WASIBridgeToHost {
                     for item in inherited {
                         guard exact || item.slot >= 3, item.slot < FdTable.processCwdSelector, seen.insert(item.slot).inserted else {
                             throw WASIAbi.Errno.EINVAL
+                        }
+                        if item.slot == Self.processRootSelector {
+                            guard exact, case .directory(let label) = item.kind, label == "/", !item.closeOnExec else {
+                                throw WASIAbi.Errno.EINVAL
+                            }
                         }
                         guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
                         // A dup must not fill an invalid source number later in the grant.
@@ -131,8 +141,12 @@ extension WASIBridgeToHost {
                         throw error
                     }
                     for item in prepared {
-                        table[item.slot] = item.entry
-                        if item.closeOnExec { table.closeOnExec.insert(item.slot) }
+                        if item.slot == Self.processRootSelector {
+                            table.processRootDirectory = FileDescriptor(rawValue: item.fd)
+                        } else {
+                            table[item.slot] = item.entry
+                            if item.closeOnExec { table.closeOnExec.insert(item.slot) }
+                        }
                     }
                     if exact { table.processWorkingDirectory = heldDirectory }
                     if restrictPaths { table.usesDirectoryGrants = true }
@@ -206,7 +220,7 @@ extension WASIBridgeToHost {
             try withDescriptorTransfer {
                 let displaced = try underlying.fdTable.withLock { table -> FdEntry? in
                     guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
-                    guard target < UInt32(Int32.max) else { throw WASIAbi.Errno.EBADF }
+                    guard target < Self.processRootSelector else { throw WASIAbi.Errno.EBADF }
                     guard source != target else { return nil }
                     let copy = try Self.copyProcessEntry(original)
                     let displaced = table[target]
@@ -227,7 +241,7 @@ extension WASIBridgeToHost {
             try withDescriptorTransfer {
                 try underlying.fdTable.withLock { table in
                     guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
-                    guard minimum < UInt32(Int32.max) else { throw WASIAbi.Errno.EINVAL }
+                    guard minimum < Self.processRootSelector else { throw WASIAbi.Errno.EINVAL }
                     let target = try Self.vacantProcessSlot(in: table, minimum: minimum)
                     table[target] = try Self.copyProcessEntry(original)
                     return Int32(target)
@@ -305,6 +319,11 @@ extension WASIBridgeToHost {
         underlying.fdTable.withLock { $0.processWorkingDirectory != nil }
     }
 
+    /// Whether `processRootSelector` resolves to an open directory on this bridge.
+    @_spi(WASIPlatform) public var hasProcessRootDirectory: Bool {
+        underlying.fdTable.withLock { $0.processRootDirectory != nil }
+    }
+
     /// Replace the retained cwd with a directory resolved from a guest directory capability.
     /// On failure the previous cwd remains available.
     @_spi(WASIPlatform) public func changeProcessDirectory(directory slot: UInt32, path: String) throws {
@@ -348,7 +367,8 @@ extension WASIBridgeToHost {
     /// supplies a relative path. Lookup never consults the host cwd. The image
     /// must be a regular file marked executable; format validation belongs to
     /// the caller, which must read this descriptor instead of reopening a path.
-    /// `UInt32(Int32.max)` addresses the retained process working directory.
+    /// `UInt32(Int32.max)` addresses the retained process working directory and
+    /// `processRootSelector` addresses the retained process root.
     /// The callback runs without the descriptor-table lock, with pthread
     /// cancellation disabled until the borrowed descriptor is closed.
     @_spi(WASIPlatform) public func withProcessExecutable<Result>(
@@ -479,17 +499,8 @@ extension WASIBridgeToHost {
         private func duplicateProcessDirectory(at slot: UInt32) throws -> CInt {
             try underlying.fdTable.withLock { table in
                 guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                let source: FileDescriptor
-                if slot == FdTable.processCwdSelector {
-                    guard let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
-                    source = cwd
-                } else {
-                    guard let entry = table[slot] else { throw WASIAbi.Errno.EBADF }
-                    guard case .directory(let candidate) = entry else { throw WASIAbi.Errno.ENOTDIR }
-                    guard let builtin = candidate as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
-                    source = builtin.fd
-                }
-                return try valueOrErrno { fcntl(source.rawValue, F_DUPFD_CLOEXEC, 5) }
+                guard let directory = try table.pathDirectory(fd: slot) as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+                return try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
             }
         }
     #endif
@@ -497,8 +508,7 @@ extension WASIBridgeToHost {
     #if canImport(Darwin)
         private static func vacantProcessSlot(in table: FdTable, minimum: UInt32) throws -> UInt32 {
             var slot = minimum
-            // Int32.max is reserved for the cwd record in process handoff.
-            while slot < UInt32(Int32.max) {
+            while slot < processRootSelector {
                 if table[slot] == nil { return slot }
                 slot += 1
             }
@@ -541,6 +551,7 @@ extension WASIBridgeToHost {
 
     /// Borrow a complete native-backed guest descriptor snapshot. Missing slots
     /// are omitted. Copies and the cancellation mask are scoped to `body`.
+    /// An installed process root is carried as a `processRootSelector` record.
     /// On iOS, the table must already use confined path lookup.
     @_spi(WASIPlatform) public func withExactProcessDescriptors<Result>(
         _ body: ([InheritedDescriptor]) throws -> Result
@@ -549,7 +560,8 @@ extension WASIBridgeToHost {
     }
 
     /// Borrow the table and optional held working directory in one snapshot.
-    /// Both are valid only during the synchronous callback.
+    /// An installed process root is included as a `processRootSelector` record.
+    /// The records and working directory are valid only during the synchronous callback.
     @_spi(WASIPlatform) public func withExactProcessSnapshot<Result>(
         _ body: ([InheritedDescriptor], CInt?) throws -> Result
     ) throws -> Result {
@@ -575,6 +587,7 @@ extension WASIBridgeToHost {
                         if exact && !table.usesDirectoryGrants { throw WASIAbi.Errno.ENOTSUP }
                     #endif
                     if !exact {
+                        guard table.processRootDirectory == nil else { throw WASIAbi.Errno.ENOTSUP }
                         for slot in UInt32(0)...2 {
                             guard table[slot]?.asFile() is StdioFileEntry else { throw WASIAbi.Errno.ENOTSUP }
                         }
@@ -589,8 +602,9 @@ extension WASIBridgeToHost {
                         }
                         guard carriesConfinement else { throw WASIAbi.Errno.ENOTSUP }
                     }
-                    guard slots.count <= 256 else { throw WASIAbi.Errno.E2BIG }
-                    let sources = try slots.map { slot -> InheritedDescriptor in
+                    let processRoot = table.processRootDirectory
+                    guard slots.count + (processRoot == nil ? 0 : 1) <= 256 else { throw WASIAbi.Errno.E2BIG }
+                    var sources = try slots.map { slot -> InheritedDescriptor in
                         guard slot <= UInt32(Int32.max), let entry = table[slot] else { throw WASIAbi.Errno.ENOTSUP }
                         let source: CInt
                         let kind: InheritedDescriptor.Kind
@@ -626,6 +640,12 @@ extension WASIBridgeToHost {
                             result.allowsPermissionChanges = (file as? RegularFileEntry)?.allowsPermissionChanges ?? false
                         }
                         return result
+                    }
+                    if let processRoot {
+                        sources.append(
+                            .init(
+                                descriptor: processRoot.rawValue, slot: Self.processRootSelector,
+                                closeOnExec: false, kind: .directory(preopen: "/")))
                     }
                     for entry in sources {
                         let fd = try valueOrErrno { fcntl(entry.descriptor, F_DUPFD_CLOEXEC, 5) }
