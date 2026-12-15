@@ -1,6 +1,7 @@
 #if (os(macOS) || os(iOS)) && FileSystem
     import Darwin
     import Foundation
+    import Synchronization
     import Testing
 
     @_spi(WASIPlatform) import WASI
@@ -11,6 +12,19 @@
             var attributes = stat()
             try #require(stat(url.path, &attributes) == 0)
             return attributes.st_mode & 0o7777
+        }
+
+        private func nativeCreationMode(in root: URL, mode: mode_t, directory: Bool = false) throws -> mode_t {
+            let url = root.appendingPathComponent(UUID().uuidString)
+            if directory {
+                try #require(mkdir(url.path, mode) == 0)
+            } else {
+                let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode)
+                try #require(fd >= 0)
+                _ = close(fd)
+            }
+            defer { try? FileManager.default.removeItem(at: url) }
+            return try permissions(url)
         }
 
         private func openGuestFile(
@@ -132,8 +146,10 @@
                 let memory = TestSupport.TestGuestMemory()
                 memory.write(Array("keys".utf8), at: 0)
                 try #require(mkdir.implementation(memory, [.i32(3), .i32(0), .i32(4)]) == [.i32(0)])
-                #expect(try permissions(root.appendingPathComponent("key")) == 0o600)
-                #expect(try permissions(root.appendingPathComponent("keys")) == 0o700)
+                let fileMode = try nativeCreationMode(in: root, mode: 0o600)
+                let directoryMode = try nativeCreationMode(in: root, mode: 0o700, directory: true)
+                #expect(try permissions(root.appendingPathComponent("key")) == fileMode)
+                #expect(try permissions(root.appendingPathComponent("keys")) == directoryMode)
             }
         }
 
@@ -160,8 +176,10 @@
                         directory: selector, path: path, oflags: flags, accessMode: .write,
                         fdflags: [.APPEND, .NONBLOCK], symlinkFollow: follow, mode: mode)
                 }
-                let fd = try create("key", flags: [.CREAT, .EXCL], mode: 0o666 & ~0o027)
-                #expect(try bridge.processStat(at: fd).st_mode & 0o7777 == 0o640)
+                let requestedFileMode: UInt32 = 0o666 & ~0o027
+                let fileMode = try nativeCreationMode(in: root, mode: mode_t(requestedFileMode))
+                let fd = try create("key", flags: [.CREAT, .EXCL], mode: requestedFileMode)
+                #expect(try bridge.processStat(at: fd).st_mode & 0o7777 == fileMode)
                 let hostCopy = try bridge.duplicateProcessFileDescriptor(at: fd)
                 defer { _ = close(hostCopy) }
                 let status = fcntl(hostCopy, F_GETFL)
@@ -170,12 +188,13 @@
                 try Data("before truncation".utf8).write(to: file)
                 let reopened = try create("key", flags: [.CREAT, .TRUNC], mode: 0o400)
                 #expect(try bridge.processStat(at: reopened).st_size == 0)
-                #expect(try permissions(file) == 0o640)
+                #expect(try permissions(file) == fileMode)
                 #expect(throws: WASIAbi.Errno.EEXIST) { try create("dangling", flags: [.CREAT, .EXCL]) }
                 #expect(throws: WASIAbi.Errno.ELOOP) { try create("dangling", flags: .CREAT, follow: false) }
                 #expect(!fm.fileExists(atPath: root.appendingPathComponent("target").path))
                 _ = try create("dangling", flags: .CREAT)
-                #expect(try permissions(root.appendingPathComponent("target")) == 0o600)
+                let targetMode = try nativeCreationMode(in: root, mode: 0o600)
+                #expect(try permissions(root.appendingPathComponent("target")) == targetMode)
                 #expect(throws: WASIAbi.Errno.EPERM) { try create("escape/outside", flags: .CREAT) }
                 #expect(throws: WASIAbi.Errno.EINVAL) { try create("special", flags: .CREAT, mode: 0o4600) }
                 #expect(throws: WASIAbi.Errno.EINVAL) { try create("directory", flags: [.CREAT, .DIRECTORY]) }
@@ -185,12 +204,68 @@
                         fdflags: .SYNC, symlinkFollow: true, mode: 0o600)
                 }
 
-                try bridge.createProcessDirectory(directory: UInt32(Int32.max), path: "keys/", mode: 0o777 & ~0o027)
+                let requestedDirectoryMode: UInt32 = 0o777 & ~0o027
+                let directoryMode = try nativeCreationMode(in: root, mode: mode_t(requestedDirectoryMode), directory: true)
+                try bridge.createProcessDirectory(directory: UInt32(Int32.max), path: "keys/", mode: requestedDirectoryMode)
                 #expect(throws: WASIAbi.Errno.EEXIST) { try bridge.createProcessDirectory(directory: selector, path: "keys", mode: 0o700) }
-                #expect(try permissions(root.appendingPathComponent("keys")) == 0o750)
+                #expect(try permissions(root.appendingPathComponent("keys")) == directoryMode)
                 #expect(throws: WASIAbi.Errno.EPERM) { try bridge.createProcessDirectory(directory: selector, path: "escape/outside", mode: 0o700) }
                 #expect(!fm.fileExists(atPath: base.appendingPathComponent("outside").path))
             }
+        }
+
+        @Test func closingTheTableDoesNotWaitForFIFOOpen() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fifo = root.appendingPathComponent("fifo")
+            try #require(mkfifo(fifo.path, 0o600) == 0)
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.installExactProcessDescriptors([
+                .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+            ])
+            let started = DispatchSemaphore(value: 0)
+            let opened = DispatchGroup()
+            let closed = DispatchGroup()
+            let openResult = Mutex<Result<UInt32, any Error>?>(nil)
+            let closeResult = Mutex<Result<Void, any Error>?>(nil)
+            DispatchQueue.global().async(group: opened) {
+                started.signal()
+                let result = Result {
+                    try bridge.openProcessFile(
+                        directory: 3, path: "fifo", oflags: .CREAT, accessMode: .write,
+                        fdflags: [], symlinkFollow: true, mode: 0o600)
+                }
+                openResult.withLock { $0 = result }
+            }
+            // Always pair the FIFO, including when close is blocked on the baseline.
+            var reader: CInt = -1
+            defer {
+                if reader < 0 { reader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) }
+                _ = opened.wait(timeout: .now() + 5)
+                _ = closed.wait(timeout: .now() + 5)
+                if reader >= 0 { _ = close(reader) }
+            }
+            try #require(started.wait(timeout: .now() + 5) == .success)
+            try #require(opened.wait(timeout: .now() + 0.1) == .timedOut)
+            DispatchQueue.global().async(group: closed) {
+                let result = Result { try bridge.close() }
+                closeResult.withLock { $0 = result }
+            }
+            let closeBeforeReader = closed.wait(timeout: .now() + 1)
+            reader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+            try #require(reader >= 0)
+            try #require(opened.wait(timeout: .now() + 5) == .success)
+            try #require(closed.wait(timeout: .now() + 5) == .success)
+            #expect(closeBeforeReader == .success)
+            try #require(closeResult.withLock { $0 }).get()
+            let result = try #require(openResult.withLock { $0 })
+            #expect(throws: WASIAbi.Errno.EBADF) { try result.get() }
         }
 
         @Test func changesDirectoryPermissionsBeneathGuestRoot() throws {

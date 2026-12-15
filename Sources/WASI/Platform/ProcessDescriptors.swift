@@ -433,12 +433,21 @@ extension WASIBridgeToHost {
                 !oflags.contains(.TRUNC) || accessMode.contains(.write)
             else { throw WASIAbi.Errno.EINVAL }
             guard fdflags.isSubset(of: [.APPEND, .NONBLOCK]) else { throw WASIAbi.Errno.ENOTSUP }
-            return try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { table, directory, permissions in
-                guard table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+            return try withProcessCreationDirectory(directory: slot, path: path, mode: mode, needsSlot: true) { directory, permissions in
                 let entry = try HostFileSystem.openFile(
                     in: directory, path: path, oflags: oflags, accessMode: accessMode,
                     fdflags: fdflags, symlinkFollow: symlinkFollow, processCreationPermissions: permissions)
-                return try table.push(entry)
+                return try withDescriptorTransfer {
+                    do {
+                        return try underlying.fdTable.withLock { table in
+                            guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                            // push rechecks capacity after the unlocked open.
+                            return try table.push(entry)
+                        }
+                    } catch {
+                        throw CleanupFailure.preserving(error, cleanup: entry.asEntry().close)
+                    }
+                }
             }
         #else
             throw WASIAbi.Errno.ENOTSUP
@@ -448,7 +457,7 @@ extension WASIBridgeToHost {
     /// Create a directory beneath a held grant, using effective guest permissions.
     @_spi(WASIPlatform) public func createProcessDirectory(directory slot: UInt32, path: String, mode: UInt32) throws {
         #if (os(macOS) || os(iOS)) && FileSystem
-            try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { _, directory, permissions in
+            try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { directory, permissions in
                 try directory.createDirectory(atPath: SandboxPrimitives.stripDirSuffix(path), permissions: permissions)
             }
         #else
@@ -458,19 +467,23 @@ extension WASIBridgeToHost {
 
     #if (os(macOS) || os(iOS)) && FileSystem
         private func withProcessCreationDirectory<Result>(
-            directory slot: UInt32, path: String, mode: UInt32,
-            _ body: (inout FdTable, DirEntry, FileDescriptor.FilePermissions) throws -> Result
+            directory slot: UInt32, path: String, mode: UInt32, needsSlot: Bool = false,
+            _ body: (DirEntry, FileDescriptor.FilePermissions) throws -> Result
         ) throws -> Result {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0), mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
-            return try underlying.fdTable.withLock { table in
+            let directory = try underlying.fdTable.withLock { table in
                 guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
                 guard table.usesDirectoryGrants, let directory = try table.pathDirectory(fd: slot) as? DirEntry,
                     directory.confinesPaths
                 else { throw WASIAbi.Errno.ENOTSUP }
-                return try body(&table, directory, .init(rawValue: CInt(mode)))
+                guard !needsSlot || table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                return DirEntry(preopenPath: directory.preopenPath, fd: FileDescriptor(rawValue: fd), confinesPaths: true)
             }
+            defer { withDescriptorTransfer { try? directory.fd.close() } }
+            return try body(directory, .init(rawValue: CInt(mode)))
         }
     #endif
 
@@ -777,7 +790,7 @@ extension WASIBridgeToHost {
             let type: mode_t
             do {
                 type = try transferableType(fd)
-            } catch let error as WASIAbi.Errno where error == .EPERM && (slot == 1 || slot == 2) {
+            } catch let error as WASIAbi.Errno where (error == .EPERM || error == .EACCES) && (slot == 1 || slot == 2) {
                 // ExtensionKit can deny metadata for an already-open output stream.
                 // Writable Darwin descriptors cannot refer to directories.
                 let flags = try valueOrErrno { fcntl(fd, F_GETFL) }
