@@ -9,6 +9,7 @@ struct DirEntry {
     let preopenPath: String?
     let fd: FileDescriptor
     var confinesPaths = false
+    var isHostRoot = false
 }
 
 extension DirEntry: WASIDir, FdWASIEntry {
