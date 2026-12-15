@@ -480,6 +480,8 @@ extension WASIBridgeToHost {
     /// Atomically create or open a file beneath a granted directory. The caller
     /// supplies POSIX permission bits after applying the guest umask; the native
     /// umask may further restrict a newly created file.
+    /// On iOS, a confined `/` grant may route `dev/null` write redirections to
+    /// the brokered null device. Create, truncate and append have no effect on that device.
     @_spi(WASIPlatform) public func openProcessFile(
         directory slot: UInt32, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
         fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, mode: UInt32

@@ -232,37 +232,70 @@
             let started = DispatchSemaphore(value: 0)
             let opened = DispatchGroup()
             let closed = DispatchGroup()
+            let openerPort = Mutex<mach_port_t>(0)
             let openResult = Mutex<Result<UInt32, any Error>?>(nil)
             let closeResult = Mutex<Result<Void, any Error>?>(nil)
-            DispatchQueue.global().async(group: opened) {
+
+            opened.enter()
+            Thread {
+                defer { opened.leave() }
+                let port = mach_thread_self()
+                defer { mach_port_deallocate(mach_task_self_, port) }
+                openerPort.withLock { $0 = port }
                 started.signal()
                 let result = Result {
                     try bridge.openProcessFile(
-                        directory: 3, path: "fifo", oflags: .CREAT, accessMode: .write,
+                        directory: 3, path: "fifo", oflags: .CREAT, accessMode: .read,
                         fdflags: [], symlinkFollow: true, mode: 0o600)
                 }
                 openResult.withLock { $0 = result }
+            }.start()
+
+            func closeBridge() {
+                DispatchQueue.global().async(group: closed) {
+                    let result = Result { try bridge.close() }
+                    closeResult.withLock { $0 = result }
+                }
             }
-            // Always pair the FIFO, including when close is blocked on the baseline.
-            var reader: CInt = -1
+
+            var closeStarted = false
+            var writer: CInt = -1
             defer {
-                if reader < 0 { reader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) }
+                // A read/write peer can release a late opener even when no reader has arrived yet.
+                if writer < 0 { writer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC) }
+                if !closeStarted { closeBridge() }
                 _ = opened.wait(timeout: .now() + 5)
                 _ = closed.wait(timeout: .now() + 5)
-                if reader >= 0 { _ = close(reader) }
+                if writer >= 0 { _ = close(writer) }
             }
             try #require(started.wait(timeout: .now() + 5) == .success)
-            try #require(opened.wait(timeout: .now() + 0.1) == .timedOut)
-            DispatchQueue.global().async(group: closed) {
-                let result = Result { try bridge.close() }
-                closeResult.withLock { $0 = result }
-            }
-            let closeBeforeReader = closed.wait(timeout: .now() + 1)
-            reader = open(fifo.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
-            try #require(reader >= 0)
+            let port = openerPort.withLock { $0 }
+            let deadline = ContinuousClock.now + .seconds(5)
+            var waiting = false
+            repeat {
+                var info = thread_basic_info()
+                var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+                let status = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+                    }
+                }
+                try #require(status == KERN_SUCCESS)
+                waiting = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
+                if !waiting { Thread.sleep(forTimeInterval: 0.001) }
+            } while !waiting && ContinuousClock.now < deadline
+            try #require(waiting)
+
+            closeBridge()
+            closeStarted = true
+            let closeBeforeWriter = closed.wait(timeout: .now() + 2)
+            // The kernel accepts a write-only nonblocking peer only once the reader is in open.
+            // A guest call that observes EBADF before entering the FIFO would leave this at ENXIO.
+            writer = open(fifo.path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+            try #require(writer >= 0)
             try #require(opened.wait(timeout: .now() + 5) == .success)
             try #require(closed.wait(timeout: .now() + 5) == .success)
-            #expect(closeBeforeReader == .success)
+            #expect(closeBeforeWriter == .success)
             try #require(closeResult.withLock { $0 }).get()
             let result = try #require(openResult.withLock { $0 })
             #expect(throws: WASIAbi.Errno.EBADF) { try result.get() }
