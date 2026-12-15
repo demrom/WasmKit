@@ -30,7 +30,7 @@
     (if (i32.ne (call $marker (i32.const -2) (i64.const 2) (i32.const 1)) (i32.const 8)) (then (call $exit (i32.const 12))))
     (if (i32.ne (call $marker (i32.const -2) (i64.const 2) (i32.const 8)) (i32.const 8)) (then (call $exit (i32.const 13))))
     ;; DIRECTORY with CREAT or TRUNC must still fail with EBADF.
-    (if (i32.ne (call $directory (i32.const -2) (i32.const 3)) (i32.const 8)) (then (call $exit (i32.const 8))))
+    (if (i32.ne (call $directory (i32.const -2) (i32.const 3)) (i32.const 8)) (then (call $exit (i32.const 17))))
     (if (i32.ne (call $directory (i32.const -2) (i32.const 10)) (i32.const 8)) (then (call $exit (i32.const 9))))
     (if (call $close (i32.const 3)) (then (call $exit (i32.const 4))))
     (if (i32.ne (call $directory (i32.const -2) (i32.const 2)) (i32.const 8))
