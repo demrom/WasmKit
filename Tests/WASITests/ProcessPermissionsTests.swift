@@ -80,7 +80,7 @@
                     [
                         .init(descriptor: cwdFD, slot: 3, closeOnExec: false, kind: .directory(preopen: nil)),
                         .init(descriptor: fileFD, slot: 5, closeOnExec: false),
-                        .init(descriptor: rootFD, slot: rootSelector, closeOnExec: false, kind: .directory(preopen: "/")),
+                        .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/")),
                     ], workingDirectory: cwdFD)
                 try fm.moveItem(at: file, to: cwd.appendingPathComponent("saved"))
                 try Data("new".utf8).write(to: file)
@@ -169,7 +169,7 @@
             let bridge = try WASIBridgeToHost(fileSystem: .host())
             try bridge.runAndClose { bridge in
                 try bridge.installExactProcessDescriptors(
-                    [.init(descriptor: rootFD, slot: selector, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    [.init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
                     workingDirectory: rootFD)
                 func create(_ path: String, flags: WASIAbi.Oflags, follow: Bool = true, mode: UInt32 = 0o600) throws -> UInt32 {
                     try bridge.openProcessFile(
@@ -314,7 +314,7 @@
             let bridge = try WASIBridgeToHost(fileSystem: .host())
             try bridge.runAndClose { bridge in
                 try bridge.installExactProcessDescriptors(
-                    [.init(descriptor: fd, slot: selector, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    [.init(descriptor: fd, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
                     workingDirectory: fd)
                 try bridge.setProcessPermissions(directory: selector, path: "home", mode: 0)
                 for directory in [selector, UInt32(Int32.max)] {

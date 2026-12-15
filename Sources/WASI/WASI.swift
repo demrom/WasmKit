@@ -1050,7 +1050,7 @@ final class WASIImplementation: Sendable {
     func fd_fdstat_get(fileDescriptor: UInt32) throws -> WASIAbi.FdStat {
         let entry: FdEntry? = try fdTable.withLock { table in
             // wasi-libc probes process directory selectors before path_open.
-            if fileDescriptor == FdTable.processCwdSelector || fileDescriptor == WASIBridgeToHost.processRootSelector {
+            if fileDescriptor == FdTable.processCwdSelector || table.isProcessRootSelector(fileDescriptor) {
                 return .directory(try table.pathDirectory(fd: fileDescriptor))
             }
             return table[fileDescriptor]

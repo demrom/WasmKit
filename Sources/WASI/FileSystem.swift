@@ -176,14 +176,17 @@ struct FdTable {
 
     static let processCwdSelector = WASIAbi.Fd(Int32.max)
 
+    func isProcessRootSelector(_ fd: WASIAbi.Fd) -> Bool {
+        fd == WASIBridgeToHost.processRootSelector && processRootDirectory != nil
+    }
+
     /// Process directory selectors are outside the guest descriptor table.
     func pathDirectory(fd: WASIAbi.Fd) throws -> any WASIDir {
         if fd == Self.processCwdSelector {
             guard let cwd = processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
             return DirEntry(preopenPath: nil, fd: cwd, confinesPaths: true)
         }
-        if fd == WASIBridgeToHost.processRootSelector {
-            guard let root = processRootDirectory else { throw WASIAbi.Errno.EBADF }
+        if isProcessRootSelector(fd), let root = processRootDirectory {
             return DirEntry(preopenPath: "/", fd: root, confinesPaths: true)
         }
         guard let entry = map[fd] else { throw WASIAbi.Errno.EBADF }
@@ -195,7 +198,7 @@ struct FdTable {
 
     /// Whether another descriptor can be installed, i.e. the table is below capacity.
     var hasCapacity: Bool {
-        map.count < WASIAbi.Fd.max - 1
+        map.count < WASIAbi.Fd.max - (processRootDirectory == nil ? 0 : 1)
     }
 
     /// Inserts an entry and returns the corresponding file descriptor
@@ -208,7 +211,7 @@ struct FdTable {
             let fd = self.nextFd
             // Wrapping to find fd again from 0 after overflow
             self.nextFd &+= 1
-            if fd == Self.processCwdSelector || fd == WASIBridgeToHost.processRootSelector || self.map[fd] != nil {
+            if fd == Self.processCwdSelector || isProcessRootSelector(fd) || self.map[fd] != nil {
                 continue
             }
             self.map[fd] = entry

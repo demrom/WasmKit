@@ -50,7 +50,7 @@ import WasmTypes
             try bridge.runAndClose { bridge in
                 try bridge.installExactProcessDescriptors(
                     [
-                        .init(descriptor: rootFd, slot: rootSelector, closeOnExec: false, kind: .directory(preopen: "/")),
+                        .init(descriptor: rootFd, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/")),
                         .init(descriptor: rootFd, slot: 4, closeOnExec: false, kind: .directory(preopen: ".")),
                         .init(descriptor: outputFd, slot: 5, closeOnExec: false, kind: .file),
                     ], workingDirectory: rootFd)
@@ -93,7 +93,7 @@ import WasmTypes
             try #require(siblingFd >= 0)
             defer { _ = close(siblingFd) }
             let rootGrant = WASIBridgeToHost.InheritedDescriptor(
-                descriptor: rootFd, slot: WASIBridgeToHost.processRootSelector,
+                descriptor: rootFd, slot: WASIBridgeToHost.processRootRecordSlot,
                 closeOnExec: false, kind: .directory(preopen: "/"))
 
             let missingRoot = try WASIBridgeToHost(fileSystem: .host())

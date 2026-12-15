@@ -5,9 +5,13 @@
 // The command bridge must mask pthread cancellation through each ownership
 // transfer, including receipt of any returned raw host descriptor.
 extension WASIBridgeToHost {
-    /// Path selector and exact snapshot tag for an independently held process root.
-    /// Install with a directory record labeled `/` and no guest descriptor flags.
+    /// Path selector for an independently held process root. Without a root grant,
+    /// this value addresses an ordinary guest descriptor.
     @_spi(WASIPlatform) public static let processRootSelector = UInt32(Int32.max - 1)
+
+    /// Exact snapshot slot for a process root record labeled `/` without guest CLOEXEC.
+    /// Guest path calls use `processRootSelector` to address the root.
+    @_spi(WASIPlatform) public static let processRootRecordSlot = UInt32(Int32.max)
 
     /// An open native description projected into the guest descriptor namespace.
     /// The embedder keeps ownership of the incoming host descriptor.
@@ -52,7 +56,7 @@ extension WASIBridgeToHost {
 
     /// Install a complete snapshot on an empty host-backed bridge configured
     /// without stdio or preopens. Omitted slots stay closed, and even an empty
-    /// snapshot disables legacy ambient path lookup. A `processRootSelector`
+    /// snapshot disables legacy ambient path lookup. A `processRootRecordSlot`
     /// record grants path access without occupying a guest descriptor slot.
     @_spi(WASIPlatform) public func installExactProcessDescriptors(_ inherited: [InheritedDescriptor]) throws {
         try installProcessDescriptors(inherited, exact: true, workingDirectory: nil)
@@ -90,15 +94,21 @@ extension WASIBridgeToHost {
                             if case .directory = table[slot] { throw WASIAbi.Errno.ENOTSUP }
                         }
                     }
+                    let includesRoot = inherited.contains { $0.slot == Self.processRootRecordSlot }
+                    if includesRoot, inherited.contains(where: { $0.slot == Self.processRootSelector }) {
+                        throw WASIAbi.Errno.EINVAL
+                    }
                     var seen: Set<UInt32> = []
                     for item in inherited {
-                        guard exact || item.slot >= 3, item.slot < FdTable.processCwdSelector, seen.insert(item.slot).inserted else {
-                            throw WASIAbi.Errno.EINVAL
-                        }
-                        if item.slot == Self.processRootSelector {
+                        guard seen.insert(item.slot).inserted else { throw WASIAbi.Errno.EINVAL }
+                        if item.slot == Self.processRootRecordSlot {
                             guard exact, case .directory(let label) = item.kind, label == "/", !item.closeOnExec else {
                                 throw WASIAbi.Errno.EINVAL
                             }
+                        } else {
+                            guard exact || item.slot >= 3, item.slot < FdTable.processCwdSelector,
+                                !table.isProcessRootSelector(item.slot)
+                            else { throw WASIAbi.Errno.EINVAL }
                         }
                         guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
                         // A dup must not fill an invalid source number later in the grant.
@@ -141,7 +151,7 @@ extension WASIBridgeToHost {
                         throw error
                     }
                     for item in prepared {
-                        if item.slot == Self.processRootSelector {
+                        if item.slot == Self.processRootRecordSlot {
                             table.processRootDirectory = FileDescriptor(rawValue: item.fd)
                         } else {
                             table[item.slot] = item.entry
@@ -220,7 +230,7 @@ extension WASIBridgeToHost {
             try withDescriptorTransfer {
                 let displaced = try underlying.fdTable.withLock { table -> FdEntry? in
                     guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
-                    guard target < Self.processRootSelector else { throw WASIAbi.Errno.EBADF }
+                    guard target < FdTable.processCwdSelector, !table.isProcessRootSelector(target) else { throw WASIAbi.Errno.EBADF }
                     guard source != target else { return nil }
                     let copy = try Self.copyProcessEntry(original)
                     let displaced = table[target]
@@ -241,7 +251,7 @@ extension WASIBridgeToHost {
             try withDescriptorTransfer {
                 try underlying.fdTable.withLock { table in
                     guard !table.isClosed, let original = table[source] else { throw WASIAbi.Errno.EBADF }
-                    guard minimum < Self.processRootSelector else { throw WASIAbi.Errno.EINVAL }
+                    guard minimum < FdTable.processCwdSelector, !table.isProcessRootSelector(minimum) else { throw WASIAbi.Errno.EINVAL }
                     let target = try Self.vacantProcessSlot(in: table, minimum: minimum)
                     table[target] = try Self.copyProcessEntry(original)
                     return Int32(target)
@@ -683,8 +693,8 @@ extension WASIBridgeToHost {
     #if canImport(Darwin)
         private static func vacantProcessSlot(in table: FdTable, minimum: UInt32) throws -> UInt32 {
             var slot = minimum
-            while slot < processRootSelector {
-                if table[slot] == nil { return slot }
+            while slot < FdTable.processCwdSelector {
+                if !table.isProcessRootSelector(slot), table[slot] == nil { return slot }
                 slot += 1
             }
             throw WASIAbi.Errno.EMFILE
@@ -726,7 +736,7 @@ extension WASIBridgeToHost {
 
     /// Borrow a complete native-backed guest descriptor snapshot. Missing slots
     /// are omitted. Copies and the cancellation mask are scoped to `body`.
-    /// An installed process root is carried as a `processRootSelector` record.
+    /// An installed process root is carried as a `processRootRecordSlot` record.
     /// On iOS, the table must already use confined path lookup.
     @_spi(WASIPlatform) public func withExactProcessDescriptors<Result>(
         _ body: ([InheritedDescriptor]) throws -> Result
@@ -735,7 +745,7 @@ extension WASIBridgeToHost {
     }
 
     /// Borrow the table and optional held working directory in one snapshot.
-    /// An installed process root is included as a `processRootSelector` record.
+    /// An installed process root is included as a `processRootRecordSlot` record.
     /// The records and working directory are valid only during the synchronous callback.
     @_spi(WASIPlatform) public func withExactProcessSnapshot<Result>(
         _ body: ([InheritedDescriptor], CInt?) throws -> Result
@@ -819,7 +829,7 @@ extension WASIBridgeToHost {
                     if let processRoot {
                         sources.append(
                             .init(
-                                descriptor: processRoot.rawValue, slot: Self.processRootSelector,
+                                descriptor: processRoot.rawValue, slot: Self.processRootRecordSlot,
                                 closeOnExec: false, kind: .directory(preopen: "/")))
                     }
                     for entry in sources {
