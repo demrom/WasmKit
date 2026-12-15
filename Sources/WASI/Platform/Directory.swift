@@ -326,13 +326,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func createDirectory(atPath path: String) throws {
-        try createDirectory(atPath: path, permissions: .ownerReadWriteExecute)
-    }
-
-    func createDirectory(atPath path: String, permissions: FileDescriptor.FilePermissions) throws {
         let result = try SandboxPrimitives.openParent(start: fd, path: path)
         try result.withFields { dir, basename in
-            try dir.createDirectory(at: basename, permissions: permissions)
+            try dir.createDirectory(at: basename, permissions: .ownerReadWriteExecute)
         }
     }
 
