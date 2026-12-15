@@ -162,6 +162,27 @@ public struct Module: Sendable {
         Instance(handle: try self.instantiateHandle(store: store, imports: imports), store: store)
     }
 
+    /// Prepare a WASI command for process replacement without running guest code.
+    @_spi(WASIPlatform)
+    public func prepareWASICommand(store: Store, imports: Imports) throws -> Instance {
+        try validateWASICommandShape()
+        let instance = try instantiate(store: store, imports: imports)
+        try instance.handle.withValue { try $0.compileAllFunctions(store: store) }
+        return instance
+    }
+
+    /// Validate shape before linking in another engine; do not run the guest.
+    @_spi(WASIPlatform)
+    public func validateWASICommandShape() throws {
+        guard start == nil, importsAreFunctionsOnly,
+              !exports.contains(where: { $0.name == "__ashell_fork_v1_start" }),
+              exportedFunctionType(named: "_start") == FunctionType(parameters: [], results: []),
+              exports.contains(where: {
+                  if case .memory = $0.descriptor { return $0.name == "memory" }
+                  return false
+              }) else { throw WasmKitError("Invalid replacement WASI command") }
+    }
+
     /// Returns the type of an exported function, if it exists.
     ///
     /// This is metadata only; it does not instantiate the module.

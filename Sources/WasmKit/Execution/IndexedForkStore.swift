@@ -300,7 +300,7 @@ extension Module {
         }
     }
 
-    private var importsAreFunctionsOnly: Bool {
+    internal var importsAreFunctionsOnly: Bool {
         imports.allSatisfy { if case .function = $0.descriptor { return true }; return false }
     }
 }

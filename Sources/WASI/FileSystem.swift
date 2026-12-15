@@ -173,6 +173,19 @@ struct FdTable {
         }
     }
 
+    static let processCwdSelector = WASIAbi.Fd(Int32.max)
+
+    /// The live cwd is a path selector, not a guest-owned descriptor slot.
+    func pathDirectory(fd: WASIAbi.Fd) throws -> any WASIDir {
+        if fd == Self.processCwdSelector {
+            guard let cwd = processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
+            return DirEntry(preopenPath: nil, fd: cwd, confinesPaths: true)
+        }
+        guard let entry = map[fd] else { throw WASIAbi.Errno.EBADF }
+        guard case .directory(let directory) = entry else { throw WASIAbi.Errno.ENOTDIR }
+        return directory
+    }
+
     var slots: Dictionary<WASIAbi.Fd, FdEntry>.Keys { map.keys }
 
     /// Whether another descriptor can be installed, i.e. the table is below capacity.
@@ -190,7 +203,7 @@ struct FdTable {
             let fd = self.nextFd
             // Wrapping to find fd again from 0 after overflow
             self.nextFd &+= 1
-            if self.map[fd] != nil {
+            if fd == Self.processCwdSelector || self.map[fd] != nil {
                 continue
             }
             self.map[fd] = entry

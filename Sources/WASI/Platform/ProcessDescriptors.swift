@@ -85,7 +85,7 @@ extension WASIBridgeToHost {
                     }
                     var seen: Set<UInt32> = []
                     for item in inherited {
-                        guard exact || item.slot >= 3, item.slot <= UInt32(Int32.max), seen.insert(item.slot).inserted else {
+                        guard exact || item.slot >= 3, item.slot < FdTable.processCwdSelector, seen.insert(item.slot).inserted else {
                             throw WASIAbi.Errno.EINVAL
                         }
                         guard table[item.slot] == nil else { throw WASIAbi.Errno.EBUSY }
@@ -233,6 +233,37 @@ extension WASIBridgeToHost {
         #endif
     }
 
+    /// Validate the replacement while the caller can still report failure to the old guest.
+    @_spi(WASIPlatform) public struct ProcessImageInputs: Sendable {
+        public let arguments: [String]
+        public let environment: [String]
+
+        public init(arguments: [String], environment: [String]) throws {
+            // Both pointer tables and NUL-terminated buffers use Preview 1 sizes.
+            for strings in [arguments, environment] {
+                guard strings.count <= UInt32.max / 4 else { throw WASIAbi.Errno.E2BIG }
+                var available = UInt32.max
+                for string in strings {
+                    guard let size = UInt32(exactly: string.utf8.count), size < available else {
+                        throw WASIAbi.Errno.E2BIG
+                    }
+                    available -= size + 1
+                }
+            }
+            self.arguments = arguments
+            self.environment = environment
+        }
+    }
+
+    /// Stop the old guest before committing its validated replacement on the same bridge.
+    @_spi(WASIPlatform) public func commitProcessExec(_ inputs: ProcessImageInputs) {
+        withDescriptorTransfer {
+            let closing = underlying.fdTable.withLock { $0.closeOnExec.sorted() }
+            for slot in closing { try? underlying.fd_close(fd: slot) }
+            underlying.replaceImageInputs(arguments: inputs.arguments, environment: inputs.environment)
+        }
+    }
+
     /// Query (-1), clear (0), or set (1) the guest CLOEXEC bit. Native flags are unchanged.
     @_spi(WASIPlatform) public func processDescriptorFlags(_ slot: UInt32, value: Int32) throws -> Int32 {
         try underlying.fdTable.withLock { table in
@@ -353,7 +384,7 @@ extension WASIBridgeToHost {
             try underlying.fdTable.withLock { table in
                 guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
                 let source: FileDescriptor
-                if slot == UInt32(Int32.max) {
+                if slot == FdTable.processCwdSelector {
                     guard let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
                     source = cwd
                 } else {
