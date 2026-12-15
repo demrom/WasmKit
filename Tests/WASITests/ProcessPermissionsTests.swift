@@ -214,6 +214,84 @@
             }
         }
 
+        @Test func processMkdirNeedsSearchAndWriteWithoutReadPermission() throws {
+            guard #available(macOS 26, iOS 26, *), geteuid() != 0 else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let parent = root.appendingPathComponent("write-search")
+            let ancestor = root.appendingPathComponent("search")
+            let nested = ancestor.appendingPathComponent("write-search")
+            try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            defer {
+                _ = chmod(ancestor.path, 0o700)
+                _ = chmod(nested.path, 0o700)
+                _ = chmod(parent.path, 0o700)
+                try? fm.removeItem(at: root)
+            }
+            try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+            try #require(chmod(parent.path, 0o300) == 0)
+            try #require(chmod(nested.path, 0o300) == 0)
+            try #require(chmod(ancestor.path, 0o100) == 0)
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+                ])
+                for path in ["write-search", "search/write-search"] {
+                    let control = "\(path)/native/"
+                    let guest = "\(path)/guest/"
+                    try #require(mkdirat(fd, control, 0o750) == 0)
+                    try bridge.createProcessDirectory(directory: 3, path: guest, mode: 0o750)
+                    #expect(try permissions(root.appendingPathComponent(guest)) == permissions(root.appendingPathComponent(control)))
+                }
+            }
+        }
+
+        @Test func processMkdirResolvesOnlyConfinedParents() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = fixture.appendingPathComponent("root")
+            let parent = root.appendingPathComponent("parent")
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: fixture) }
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("inside").path, withDestinationPath: "parent")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("outside").path, withDestinationPath: "..")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("absolute").path, withDestinationPath: parent.path)
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dangling").path, withDestinationPath: "missing")
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+                ])
+                try bridge.createProcessDirectory(directory: 3, path: "./inside//created///", mode: 0o700)
+                #expect(fm.fileExists(atPath: parent.appendingPathComponent("created").path))
+                let combiningName = "\u{0301}child"
+                try bridge.createProcessDirectory(directory: 3, path: "parent/\(combiningName)", mode: 0o700)
+                #expect(fm.fileExists(atPath: parent.appendingPathComponent(combiningName).path))
+                try bridge.createProcessDirectory(directory: 3, path: "parent/../local", mode: 0o700)
+                #expect(fm.fileExists(atPath: root.appendingPathComponent("local").path))
+                for (path, error): (String, WASIAbi.Errno) in [
+                    ("", .ENOENT), ("parent/absent/.", .ENOENT), ("dangling/child", .ENOENT),
+                    (".", .EEXIST), ("parent/.", .EEXIST), ("parent/../", .EEXIST),
+                    ("inside/", .EEXIST), ("dangling/", .EEXIST),
+                    ("../escaped", .EPERM), ("..", .EPERM), ("outside/escaped", .EPERM),
+                    ("absolute/rejected", .EPERM), ("/escaped", .EPERM), ("leaf\0suffix", .EINVAL),
+                ] {
+                    #expect(throws: error) { try bridge.createProcessDirectory(directory: 3, path: path, mode: 0o700) }
+                }
+                #expect(!fm.fileExists(atPath: fixture.appendingPathComponent("escaped").path))
+                #expect(!fm.fileExists(atPath: parent.appendingPathComponent("rejected").path))
+                #expect(!fm.fileExists(atPath: root.appendingPathComponent("missing").path))
+            }
+        }
+
         private func requireWaitingThread(_ port: mach_port_t) throws {
             let deadline = ContinuousClock.now + .seconds(5)
             var waiting = false
