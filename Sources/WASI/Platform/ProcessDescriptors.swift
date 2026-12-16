@@ -953,8 +953,91 @@ extension WASIImplementation {
         directory slot: UInt32, path: String, _ body: (FileDescriptor, String) throws -> Result
     ) throws -> Result? {
         #if (os(macOS) || os(iOS)) && FileSystem
+            guard #available(macOS 26, iOS 26, *), let route = processParentRoute(directory: slot, path: path) else {
+                return nil
+            }
+            return try withDescriptorTransfer {
+                let resolved: FileDescriptor? = try fdTable.withLock { table in
+                    guard let root = table.processRootDirectory else { return nil }
+                    guard !table.isClosed, let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
+                    guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
+                    return try resolveProcessParent(root: root, cwd: cwd, steps: route.steps)
+                }
+                guard let resolved else { return nil }
+                defer { try? resolved.close() }
+                return try body(resolved, route.remainder)
+            }
+        #else
+            return nil
+        #endif
+    }
+
+    /// Resolve both operands from a single owned snapshot when either uses a
+    /// retained cwd parent. Ordinary Preview 1 rename keeps its existing path.
+    func renameThroughProcessParent(oldFd: UInt32, oldPath: String, newFd: UInt32, newPath: String) throws -> Bool {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            guard #available(macOS 26, iOS 26, *) else { return false }
+            let sourceRoute = processParentRoute(directory: oldFd, path: oldPath)
+            let destinationRoute = processParentRoute(directory: newFd, path: newPath)
+            guard sourceRoute != nil || destinationRoute != nil else { return false }
+            return try withDescriptorTransfer {
+                var copies: [UInt32: DirEntry] = [:]
+                var parents: [Int: FileDescriptor] = [:]
+                defer {
+                    for directory in copies.values { try? directory.fd.close() }
+                    for parent in parents.values { try? parent.close() }
+                }
+                let snapshot: (root: FileDescriptor, cwd: FileDescriptor, source: DirEntry, destination: DirEntry)? =
+                    try fdTable.withLock { table in
+                        guard table.processRootDirectory != nil else { return nil }
+                        guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                        guard sourceRoute == nil || !oldPath.utf8.contains(0),
+                            destinationRoute == nil || !newPath.utf8.contains(0)
+                        else { throw WASIAbi.Errno.EINVAL }
+                        func duplicateDirectory(_ slot: UInt32) throws -> DirEntry {
+                            if let existing = copies[slot] { return existing }
+                            guard let directory = try table.pathDirectory(fd: slot) as? DirEntry else { throw WASIAbi.Errno.EBADF }
+                            let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                            let copy = DirEntry(
+                                preopenPath: directory.preopenPath, fd: FileDescriptor(rawValue: fd),
+                                confinesPaths: directory.confinesPaths, isHostRoot: directory.isHostRoot)
+                            copies[slot] = copy
+                            return copy
+                        }
+                        return (
+                            try duplicateDirectory(WASIBridgeToHost.processRootSelector).fd,
+                            try duplicateDirectory(FdTable.processCwdSelector).fd,
+                            try duplicateDirectory(oldFd), try duplicateDirectory(newFd)
+                        )
+                    }
+                guard let snapshot else { return false }
+                func resolve(_ route: ProcessParentRoute?, directory: DirEntry, path: String) throws -> (DirEntry, String) {
+                    guard let route else { return (directory, path) }
+                    let parent: FileDescriptor
+                    if let existing = parents[route.steps] {
+                        parent = existing
+                    } else {
+                        parent = try resolveProcessParent(root: snapshot.root, cwd: snapshot.cwd, steps: route.steps)
+                        parents[route.steps] = parent
+                    }
+                    return (DirEntry(preopenPath: nil, fd: parent, confinesPaths: true, usesProcessParentLookup: true), route.remainder)
+                }
+                let (source, sourcePath) = try resolve(sourceRoute, directory: snapshot.source, path: oldPath)
+                let (destination, destinationPath) = try resolve(destinationRoute, directory: snapshot.destination, path: newPath)
+                try source.rename(from: sourcePath, toDir: destination, to: destinationPath)
+                return true
+            }
+        #else
+            return false
+        #endif
+    }
+
+    #if (os(macOS) || os(iOS)) && FileSystem
+        private typealias ProcessParentRoute = (steps: Int, remainder: String)
+
+        private func processParentRoute(directory slot: UInt32, path: String) -> ProcessParentRoute? {
             let bytes = path.utf8
-            guard #available(macOS 26, iOS 26, *), slot == FdTable.processCwdSelector, bytes.first == UInt8(ascii: ".") else { return nil }
+            guard slot == FdTable.processCwdSelector, bytes.first == UInt8(ascii: ".") else { return nil }
             var components = bytes.split(separator: UInt8(ascii: "/"))[...]
             var steps = 0
             while let next = components.first {
@@ -967,39 +1050,31 @@ extension WASIImplementation {
             }
             guard steps > 0 else { return nil }
             let remainder = components.first.map { String(decoding: bytes[$0.startIndex...], as: UTF8.self) } ?? "."
-            return try withDescriptorTransfer {
-                let resolved: FileDescriptor? = try fdTable.withLock { table in
-                    guard let root = table.processRootDirectory else { return nil }
-                    guard !table.isClosed, let cwd = table.processWorkingDirectory else { throw WASIAbi.Errno.EBADF }
-                    guard !bytes.contains(0) else { throw WASIAbi.Errno.EINVAL }
-                    let rootIdentity = try WASIBridgeToHost.nativeStat(root.rawValue)
-                    var current = try WASIBridgeToHost.reopenProcessDirectory(root: root.rawValue, directory: cwd.rawValue).fd
-                    do {
-                        for _ in 0..<steps {
-                            let identity = try WASIBridgeToHost.nativeStat(current)
-                            guard identity.st_dev != rootIdentity.st_dev || identity.st_ino != rootIdentity.st_ino else {
-                                throw WASIAbi.Errno.EPERM
-                            }
-                            // The live directory determines its parent. Use that parent only after
-                            // the kernel admits the same object beneath the held root.
-                            let parent = try valueOrErrno { Darwin.openat(current, "..", O_SEARCH | O_CLOEXEC) }
-                            defer { _ = Darwin.close(parent) }
-                            let verified = try WASIBridgeToHost.reopenProcessDirectory(root: root.rawValue, directory: parent)
-                            _ = Darwin.close(current)
-                            current = verified.fd
-                        }
-                        return FileDescriptor(rawValue: current)
-                    } catch {
-                        _ = Darwin.close(current)
-                        throw error
+            return (steps, remainder)
+        }
+
+        @available(macOS 26, iOS 26, *)
+        private func resolveProcessParent(root: FileDescriptor, cwd: FileDescriptor, steps: Int) throws -> FileDescriptor {
+            let rootIdentity = try WASIBridgeToHost.nativeStat(root.rawValue)
+            var current = try WASIBridgeToHost.reopenProcessDirectory(root: root.rawValue, directory: cwd.rawValue).fd
+            do {
+                for _ in 0..<steps {
+                    let identity = try WASIBridgeToHost.nativeStat(current)
+                    guard identity.st_dev != rootIdentity.st_dev || identity.st_ino != rootIdentity.st_ino else {
+                        throw WASIAbi.Errno.EPERM
                     }
+                    // Use the live parent only after the kernel admits the same object beneath the held root.
+                    let parent = try valueOrErrno { Darwin.openat(current, "..", O_SEARCH | O_CLOEXEC) }
+                    defer { _ = Darwin.close(parent) }
+                    let verified = try WASIBridgeToHost.reopenProcessDirectory(root: root.rawValue, directory: parent)
+                    _ = Darwin.close(current)
+                    current = verified.fd
                 }
-                guard let resolved else { return nil }
-                defer { try? resolved.close() }
-                return try body(resolved, remainder)
+                return FileDescriptor(rawValue: current)
+            } catch {
+                _ = Darwin.close(current)
+                throw error
             }
-        #else
-            return nil
-        #endif
-    }
+        }
+    #endif
 }

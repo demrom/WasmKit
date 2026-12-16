@@ -26,10 +26,10 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
     #endif
 
-    private func operationParent(path: String) throws -> SplitPath {
+    private func operationParent(path: String, ignoreTrailingSlash: Bool = false) throws -> SplitPath {
         #if (os(macOS) || os(iOS)) && FileSystem
             if #available(macOS 26, iOS 26, *), usesProcessParentLookup {
-                return try SandboxPrimitives.openProcessParent(start: fd, path: path)
+                return try SandboxPrimitives.openProcessParent(start: fd, path: path, ignoreTrailingSlash: ignoreTrailingSlash)
             }
         #endif
         return try SandboxPrimitives.openParent(start: fd, path: path)
@@ -336,7 +336,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func createDirectory(atPath path: String) throws {
-        let result = try operationParent(path: path)
+        let result = try operationParent(path: path, ignoreTrailingSlash: true)
         try result.withFields { dir, basename in
             try dir.createDirectory(at: basename, permissions: .ownerReadWriteExecute)
         }

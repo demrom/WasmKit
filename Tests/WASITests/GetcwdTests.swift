@@ -223,7 +223,8 @@ import WasmTypes
             let bridge = try WASIBridgeToHost(fileSystem: .host())
             try bridge.runAndClose { bridge in
                 try bridge.installExactProcessDescriptors([
-                    .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))
+                    .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/")),
+                    .init(descriptor: rootFD, slot: 4, closeOnExec: false, kind: .directory(preopen: nil)),
                 ])
                 try bridge.changeProcessDirectory(directory: rootSelector, path: "parent/cwd")
                 try fm.moveItem(at: parent, to: moved)
@@ -267,11 +268,14 @@ import WasmTypes
                 case "path_create_directory":
                     #expect(fm.fileExists(atPath: moved.appendingPathComponent("out").path))
                     #expect(!fm.fileExists(atPath: parent.appendingPathComponent("out").path))
+                    try #require(call("../new/") == ok)
+                    #expect(fm.fileExists(atPath: moved.appendingPathComponent("new").path))
+                    #expect(!fm.fileExists(atPath: parent.appendingPathComponent("new").path))
                 case "path_rename":
                     #expect(try Data(contentsOf: moved.appendingPathComponent("renamed")) == Data([42]))
                     #expect(try Data(contentsOf: parent.appendingPathComponent("file")) == Data([99]))
                     let rootSlot = Value.i32(rootSelector)
-                    try #require(call("../renamed", destination: "mixed", destinationFD: rootSlot) == ok)
+                    try #require(call("../renamed", destination: "mixed", destinationFD: .i32(4)) == ok)
                     try #require(call("mixed", destination: "../restored", sourceFD: rootSlot) == ok)
                     #expect(try Data(contentsOf: moved.appendingPathComponent("restored")) == Data([42]))
                 case "path_readlink":
@@ -285,6 +289,79 @@ import WasmTypes
                 #expect(fm.fileExists(atPath: fixture.appendingPathComponent("empty").path))
                 #expect(!fm.fileExists(atPath: fixture.appendingPathComponent("out").path))
                 #expect(!fm.fileExists(atPath: fixture.appendingPathComponent("renamed").path))
+            }
+        }
+
+        @Test func preview1RenameUsesOneCwdDuringConcurrentChdir() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let directories = ["first", "second"]
+            let count = 96
+            for directory in directories {
+                let parent = root.appendingPathComponent(directory)
+                try fm.createDirectory(at: parent.appendingPathComponent("cwd"), withIntermediateDirectories: true)
+                for index in 0..<count {
+                    try Data(directory.utf8).write(to: parent.appendingPathComponent("source-\(index)"))
+                }
+            }
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                let rootSlot = WASIBridgeToHost.processRootSelector
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))
+                ])
+                try bridge.changeProcessDirectory(directory: rootSlot, path: "first/cwd")
+                let started = DispatchSemaphore(value: 0)
+                let stop = DispatchSemaphore(value: 0)
+                let stopped = DispatchGroup()
+                DispatchQueue.global().async(group: stopped) {
+                    var next = 1
+                    started.signal()
+                    while stop.wait(timeout: .now()) == .timedOut {
+                        do {
+                            try bridge.changeProcessDirectory(directory: rootSlot, path: "\(directories[next])/cwd")
+                        } catch {
+                            Issue.record(error)
+                            break
+                        }
+                        next = 1 - next
+                    }
+                }
+                defer {
+                    stop.signal()
+                    #expect(stopped.wait(timeout: .now() + 5) == .success)
+                }
+                try #require(started.wait(timeout: .now() + 5) == .success)
+
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(capabilities: [.fileSystem])
+                let rename = try #require(functions["path_rename"])
+                let memory = TestSupport.TestGuestMemory()
+                let cwd = Value.i32(UInt32(Int32.max))
+                for index in 0..<count {
+                    let source = Array("../source-\(index)".utf8)
+                    let destination = Array("../destination-\(index)".utf8)
+                    memory.write(source, at: 0)
+                    memory.write(destination, at: 256)
+                    try #require(
+                        rename.implementation(memory, [cwd, .i32(0), .i32(UInt32(source.count)), cwd, .i32(256), .i32(UInt32(destination.count))])
+                            == [.i32(0)])
+                }
+                for index in 0..<count {
+                    let destinations = directories.compactMap { directory -> (String, Data)? in
+                        let path = root.appendingPathComponent(directory).appendingPathComponent("destination-\(index)")
+                        return (try? Data(contentsOf: path)).map { (directory, $0) }
+                    }
+                    let (directory, contents) = try #require(destinations.first)
+                    try #require(destinations.count == 1)
+                    try #require(contents == Data(directory.utf8), "rename sampled cwd twice for file \(index)")
+                }
             }
         }
 

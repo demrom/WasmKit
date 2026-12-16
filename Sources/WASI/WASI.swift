@@ -1760,21 +1760,10 @@ final class WASIImplementation: Sendable {
         oldFd: WASIAbi.Fd, oldPath: String,
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
-        func rename(from source: any WASIDir, path: String) throws {
-            if try withProcessOperationDirectory(
-                fd: newFd, path: newPath,
-                {
-                    try source.rename(from: path, toDir: $0, to: $1)
-                }) != nil
-            {
-                return
-            }
-            try source.rename(from: path, toDir: directoryEntry(fd: newFd), to: newPath)
-        }
-        if try withProcessOperationDirectory(fd: oldFd, path: oldPath, { try rename(from: $0, path: $1) }) != nil {
-            return
-        }
-        try rename(from: directoryEntry(fd: oldFd), path: oldPath)
+        if try renameThroughProcessParent(oldFd: oldFd, oldPath: oldPath, newFd: newFd, newPath: newPath) { return }
+        let oldDirEntry = try directoryEntry(fd: oldFd)
+        let newDirEntry = try directoryEntry(fd: newFd)
+        try oldDirEntry.rename(from: oldPath, toDir: newDirEntry, to: newPath)
     }
 
     /// Create a symbolic link.
