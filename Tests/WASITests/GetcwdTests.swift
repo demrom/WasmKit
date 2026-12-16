@@ -142,6 +142,20 @@ import WasmTypes
                         [.i32(cwdSlot), .i32(1), .i32(0), .i32(escapeLength), .i32(0), .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(64)])
                         == denied)
                 #expect(try bridge.processStat(directory: cwdSlot, path: "../marker", symlinkFollow: true).st_size == 1)
+                try bridge.setProcessPermissions(directory: cwdSlot, path: "../marker", mode: 0o700)
+                try bridge.withProcessExecutable(directory: cwdSlot, path: "../marker") { fd in
+                    var byte: UInt8 = 0
+                    #expect(Darwin.read(fd, &byte, 1) == 1)
+                    #expect(byte == 42)
+                }
+                try bridge.createProcessDirectory(directory: cwdSlot, path: "../out", mode: 0o700)
+                let file = try bridge.openProcessFile(
+                    directory: cwdSlot, path: "../out/created", oflags: [.CREAT, .EXCL], accessMode: .write,
+                    fdflags: [], symlinkFollow: false, mode: 0o600)
+                #expect(try bridge.processStat(at: file).st_mode & 0o777 == 0o600)
+                #expect(fm.fileExists(atPath: moved.appendingPathComponent("out/created").path))
+                #expect(!fm.fileExists(atPath: parent.appendingPathComponent("out").path))
+
                 #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: cwdSlot, path: "../escape", symlinkFollow: true) }
                 #expect(throws: WASIAbi.Errno.EPERM) { try bridge.changeProcessDirectory(directory: cwdSlot, path: "../../..") }
                 #expect(throws: WASIAbi.Errno.EPERM) { try bridge.changeProcessDirectory(directory: 4, path: "..") }

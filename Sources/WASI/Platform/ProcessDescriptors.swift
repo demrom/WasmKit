@@ -376,18 +376,8 @@ extension WASIBridgeToHost {
             guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
             try withDescriptorTransfer {
-                let candidate: FileDescriptor
-                if let resolved = try underlying.withProcessParentPath(
-                    directory: slot, path: path,
-                    { parent, remainder in
-                        try Self.openProcessDirectory(beneath: parent.rawValue, path: remainder)
-                    })
-                {
-                    candidate = FileDescriptor(rawValue: resolved)
-                } else {
-                    let directory = try duplicateProcessDirectory(at: slot)
-                    defer { _ = Darwin.close(directory) }
-                    candidate = FileDescriptor(rawValue: try Self.openProcessDirectory(beneath: directory, path: path))
+                let candidate = try withProcessDirectory(at: slot, path: path) { directory, relative in
+                    FileDescriptor(rawValue: try Self.openProcessDirectory(beneath: directory.fd.rawValue, path: relative))
                 }
                 let previous: FileDescriptor?
                 do {
@@ -454,18 +444,8 @@ extension WASIBridgeToHost {
                 guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
                 guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
                 guard underlying.fdTable.withLock({ $0.usesDirectoryGrants }) else { throw WASIAbi.Errno.ENOTSUP }
-                if let attributes = try underlying.withProcessParentPath(
-                    directory: slot, path: path,
-                    { parent, remainder in
-                        try Self.confinedStat(directory: parent.rawValue, path: remainder, symlinkFollow: symlinkFollow)
-                    })
-                {
-                    return attributes
-                }
-                return try withDescriptorTransfer {
-                    let directory = try duplicateProcessDirectory(at: slot)
-                    defer { _ = Darwin.close(directory) }
-                    return try Self.confinedStat(directory: directory, path: path, symlinkFollow: symlinkFollow)
+                return try withProcessDirectory(at: slot, path: path) { directory, relative in
+                    try Self.confinedStat(directory: directory.fd.rawValue, path: relative, symlinkFollow: symlinkFollow)
                 }
             #else
                 throw WASIAbi.Errno.ENOTSUP
@@ -491,7 +471,7 @@ extension WASIBridgeToHost {
                 !oflags.contains(.TRUNC) || accessMode.contains(.write)
             else { throw WASIAbi.Errno.EINVAL }
             guard fdflags.isSubset(of: [.APPEND, .NONBLOCK]) else { throw WASIAbi.Errno.ENOTSUP }
-            return try withProcessCreationDirectory(directory: slot, path: path, mode: mode, needsSlot: true) { directory, permissions in
+            return try withProcessCreationDirectory(directory: slot, path: path, mode: mode, needsSlot: true) { directory, path, permissions in
                 let entry = try HostFileSystem.openFile(
                     in: directory, path: path, oflags: oflags, accessMode: accessMode,
                     fdflags: fdflags, symlinkFollow: symlinkFollow, beneathPermissions: permissions)
@@ -515,7 +495,7 @@ extension WASIBridgeToHost {
     @_spi(WASIPlatform) public func createProcessDirectory(directory slot: UInt32, path: String, mode: UInt32) throws {
         #if (os(macOS) || os(iOS)) && FileSystem
             guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
-            try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { directory, permissions in
+            try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { directory, path, permissions in
                 // Split on the kernel's separator byte, including next to a combining scalar.
                 let separator = UInt8(ascii: "/")
                 guard path.utf8.first != separator else { throw WASIAbi.Errno.EPERM }
@@ -541,24 +521,19 @@ extension WASIBridgeToHost {
     #if (os(macOS) || os(iOS)) && FileSystem
         private func withProcessCreationDirectory<Result>(
             directory slot: UInt32, path: String, mode: UInt32, needsSlot: Bool = false,
-            _ body: (DirEntry, FileDescriptor.FilePermissions) throws -> Result
+            _ body: (DirEntry, String, FileDescriptor.FilePermissions) throws -> Result
         ) throws -> Result {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0), mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
-            // Own the duplicate across an unlocked native lookup, including cancellation points.
-            return try withDescriptorTransfer {
-                let directory = try underlying.fdTable.withLock { table in
+            return try withProcessDirectory(at: slot, path: path) { directory, relative in
+                guard directory.confinesPaths else { throw WASIAbi.Errno.ENOTSUP }
+                try underlying.fdTable.withLock { table in
                     guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                    guard table.usesDirectoryGrants, let directory = try table.pathDirectory(fd: slot) as? DirEntry,
-                        directory.confinesPaths
-                    else { throw WASIAbi.Errno.ENOTSUP }
+                    guard table.usesDirectoryGrants else { throw WASIAbi.Errno.ENOTSUP }
                     guard !needsSlot || table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
-                    let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
-                    return DirEntry(preopenPath: directory.preopenPath, fd: FileDescriptor(rawValue: fd), confinesPaths: true)
                 }
-                defer { try? directory.fd.close() }
-                return try body(directory, .init(rawValue: CInt(mode)))
+                return try body(directory, relative, .init(rawValue: CInt(mode)))
             }
         }
     #endif
@@ -634,9 +609,8 @@ extension WASIBridgeToHost {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0) else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
-            return try withDescriptorTransfer {
-                let directory = try duplicateProcessDirectory(at: slot)
-                defer { _ = Darwin.close(directory) }
+            return try withProcessDirectory(at: slot, path: path) { entry, path in
+                let directory = entry.fd.rawValue
                 // A failed permission change must not open a FIFO and wake a writer.
                 // Recheck the opened descriptor below because names can be replaced.
                 let target: stat?
@@ -731,11 +705,29 @@ extension WASIBridgeToHost {
             return attributes
         }
 
-        private func duplicateProcessDirectory(at slot: UInt32) throws -> CInt {
-            try underlying.fdTable.withLock { table in
-                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                guard let directory = try table.pathDirectory(fd: slot) as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
-                return try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+        // Keep a duplicate for the entire lookup. The table lock must not
+        // cover a blocking open, and the cwd can change while it is in flight.
+        private func withProcessDirectory<Result>(
+            at slot: UInt32, path: String,
+            _ body: (DirEntry, String) throws -> Result
+        ) throws -> Result {
+            if let result = try underlying.withProcessParentPath(
+                directory: slot, path: path,
+                { parent, remainder in
+                    return try body(DirEntry(preopenPath: nil, fd: parent, confinesPaths: true), remainder)
+                })
+            {
+                return result
+            }
+            return try withDescriptorTransfer {
+                let directory = try underlying.fdTable.withLock { table in
+                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                    guard let directory = try table.pathDirectory(fd: slot) as? DirEntry else { throw WASIAbi.Errno.ENOTSUP }
+                    let fd = try valueOrErrno { fcntl(directory.fd.rawValue, F_DUPFD_CLOEXEC, 5) }
+                    return DirEntry(preopenPath: directory.preopenPath, fd: FileDescriptor(rawValue: fd), confinesPaths: directory.confinesPaths)
+                }
+                defer { try? directory.fd.close() }
+                return try body(directory, path)
             }
         }
     #endif
