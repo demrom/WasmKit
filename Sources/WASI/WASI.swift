@@ -1049,8 +1049,8 @@ final class WASIImplementation: Sendable {
     /// - Parameter fileDescriptor: File descriptor to get attribute.
     func fd_fdstat_get(fileDescriptor: UInt32) throws -> WASIAbi.FdStat {
         let entry: FdEntry? = try fdTable.withLock { table in
-            // wasi-libc probes the cwd selector before opening relative paths.
-            if fileDescriptor == FdTable.processCwdSelector, table.processWorkingDirectory != nil {
+            // wasi-libc probes process directory selectors before path_open.
+            if fileDescriptor == FdTable.processCwdSelector || table.isProcessRootSelector(fileDescriptor) {
                 return .directory(try table.pathDirectory(fd: fileDescriptor))
             }
             return table[fileDescriptor]
@@ -1450,8 +1450,19 @@ final class WASIImplementation: Sendable {
         }
     #endif
 
+    private func withProcessOperationDirectory<Result>(
+        fd: WASIAbi.Fd, path: String, _ body: (DirEntry, String) throws -> Result
+    ) throws -> Result? {
+        try withProcessParentPath(directory: fd, path: path) { parent, remainder in
+            try body(DirEntry(preopenPath: nil, fd: parent, confinesPaths: true, usesProcessParentLookup: true), remainder)
+        }
+    }
+
     /// Create a directory.
     func path_create_directory(dirFd: WASIAbi.Fd, path: String) throws {
+        if try withProcessOperationDirectory(fd: dirFd, path: path, { try $0.createDirectory(atPath: $1) }) != nil {
+            return
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.createDirectory(atPath: path)
@@ -1475,6 +1486,18 @@ final class WASIImplementation: Sendable {
         dirFd: WASIAbi.Fd, flags: WASIAbi.LookupFlags, path: String
     ) throws -> WASIAbi.Filestat {
         NSLog("%@", "WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if #available(macOS 26, iOS 26, *),
+                let attributes = try withProcessParentPath(
+                    directory: dirFd, path: path,
+                    { parent, remainder in
+                        try WASIBridgeToHost.confinedStat(
+                            directory: parent.rawValue, path: remainder, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
+                    })
+            {
+                return WASIAbi.Filestat(stat: FileDescriptor.Attributes(rawValue: attributes))
+            }
+        #endif
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.attributes(path: path, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
@@ -1585,7 +1608,7 @@ final class WASIImplementation: Sendable {
 
     /// Open a file or directory.
     ///
-    /// Lookup, open, and push share one `fdTable` lock scope: the new entry holds
+    /// Ordinary lookup, open, and push share one `fdTable` lock scope: the new entry holds
     /// non-Sendable existentials, so it must be built inside the closure to satisfy
     /// the lock's `sending` requirement. A full table is rejected before the open,
     /// so a successful open is never orphaned by a failing install.
@@ -1598,7 +1621,35 @@ final class WASIImplementation: Sendable {
         fsRightsInheriting: WASIAbi.Rights,
         fdflags: WASIAbi.Fdflags
     ) throws -> WASIAbi.Fd {
-        try fdTable.withLock { table in
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if let opened = try withProcessParentPath(
+                    directory: dirFd, path: path,
+                    { parent, remainder in
+                        try fdTable.withLock { table in
+                            guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                            guard table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                        }
+                        var accessMode: FileAccessMode = []
+                        if fsRightsBase.contains(.FD_READ) { accessMode.insert(.read) }
+                        if fsRightsBase.contains(.FD_WRITE) { accessMode.insert(.write) }
+                        let entry = try HostFileSystem.openFile(
+                            in: DirEntry(preopenPath: nil, fd: parent, confinesPaths: true),
+                            path: remainder, oflags: oflags, accessMode: accessMode, fdflags: fdflags,
+                            symlinkFollow: dirFlags.contains(.SYMLINK_FOLLOW), beneathPermissions: .ownerReadWrite)
+                        do {
+                            return try fdTable.withLock { table in
+                                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                                return try table.push(entry)
+                            }
+                        } catch {
+                            throw CleanupFailure.preserving(error, cleanup: entry.asEntry().close)
+                        }
+                    })
+            {
+                return opened
+            }
+        #endif
+        return try fdTable.withLock { table in
             NSLog("%@", "WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
             var legacyDirectory: (any WASIDir)?
             #if os(iOS)
@@ -1649,6 +1700,9 @@ final class WASIImplementation: Sendable {
             }
             return WASIAbi.Size(count)
         }
+        if let count = try withProcessOperationDirectory(fd: fd, path: path, { try copyLink($0.readlink(atPath: $1)) }) {
+            return count
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: fd) {
             return try copyLink(directory.readlink(atPath: path))
@@ -1681,6 +1735,9 @@ final class WASIImplementation: Sendable {
 
     /// Remove a directory.
     func path_remove_directory(dirFd: WASIAbi.Fd, path: String) throws {
+        if try withProcessOperationDirectory(fd: dirFd, path: path, { try $0.removeDirectory(atPath: $1) }) != nil {
+            return
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.removeDirectory(atPath: path)
@@ -1703,6 +1760,7 @@ final class WASIImplementation: Sendable {
         oldFd: WASIAbi.Fd, oldPath: String,
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
+        if try renameThroughProcessParent(oldFd: oldFd, oldPath: oldPath, newFd: newFd, newPath: newPath) { return }
         let oldDirEntry = try directoryEntry(fd: oldFd)
         let newDirEntry = try directoryEntry(fd: newFd)
         try oldDirEntry.rename(from: oldPath, toDir: newDirEntry, to: newPath)
@@ -1742,6 +1800,9 @@ final class WASIImplementation: Sendable {
 
     /// Unlink a file.
     func path_unlink_file(dirFd: WASIAbi.Fd, path: String) throws {
+        if try withProcessOperationDirectory(fd: dirFd, path: path, { try $0.removeFile(atPath: $1) }) != nil {
+            return
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.removeFile(atPath: path)

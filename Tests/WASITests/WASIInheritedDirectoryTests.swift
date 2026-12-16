@@ -6,6 +6,235 @@
     import WasmTypes
 
     @Suite struct WASIInheritedDirectoryTests {
+        @Test(arguments: [UInt32(4), 2_147_483_646])
+        func exactSnapshotKeepsRootSelectorAcrossDescriptorReplacement(rootSlot: UInt32) throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            let sub = root.appendingPathComponent("sub")
+            try fm.createDirectory(at: sub, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+            let outside = base.appendingPathComponent("outside", isDirectory: true)
+            try fm.createDirectory(at: outside, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("escape").path, withDestinationPath: "../outside")
+            let rootFD = Darwin.open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = Darwin.close(rootFD) }
+            let subFD = Darwin.open(sub.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(subFD >= 0)
+            defer { _ = Darwin.close(subFD) }
+            let file = root.appendingPathComponent("file")
+            try Data("ab".utf8).write(to: file)
+            let fileFD = Darwin.open(file.path, O_RDONLY | O_CLOEXEC)
+            try #require(fileFD >= 0)
+            defer { _ = Darwin.close(fileFD) }
+
+            let snapshotSlot = rootSlot == 4 ? rootSlot : WASIBridgeToHost.processRootRecordSlot
+            let parent = try WASIBridgeToHost(fileSystem: .host())
+            try parent.runAndClose { parent in
+                try parent.installExactProcessDescriptors(
+                    [
+                        .init(descriptor: fileFD, slot: 0, closeOnExec: true),
+                        .init(descriptor: subFD, slot: 3, closeOnExec: false, kind: .directory(preopen: ".")),
+                        .init(descriptor: rootFD, slot: snapshotSlot, closeOnExec: false, kind: .directory(preopen: "/")),
+                    ], workingDirectory: subFD)
+                try parent.changeProcessDirectory(directory: rootSlot, path: "sub")
+                for slot in UInt32(3)...9 {
+                    try parent.duplicateProcessDescriptor(0, to: slot)
+                    #expect(try parent.processDescriptorFlags(slot, value: -1) == 0)
+                }
+
+                let child = try WASIBridgeToHost(fileSystem: .host())
+                try child.runAndClose { child in
+                    try parent.withExactProcessSnapshot { entries, cwd in
+                        #expect(entries.contains { $0.slot == WASIBridgeToHost.processRootRecordSlot } == (rootSlot != 4))
+                        #expect(!entries.contains { $0.slot == WASIBridgeToHost.processRootSelector })
+                        try child.installExactProcessDescriptors(entries, workingDirectory: #require(cwd))
+                    }
+                    let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = child.hostFunctions(
+                        capabilities: [.stdio, .fileSystem], stubUnlinked: false)
+                    let prestat = try #require(functions["fd_prestat_dir_name"])
+                    let close = try #require(functions["fd_close"])
+                    let read = try #require(functions["fd_read"])
+                    let fdstat = try #require(functions["fd_fdstat_get"])
+                    let stat = try #require(functions["path_filestat_get"])
+                    let memory = TestSupport.TestGuestMemory()
+                    let badFD: [Value] = [.i32(UInt32(WASIAbi.Errno.EBADF.rawValue))]
+                    #expect(try child.processDescriptorFlags(0, value: -1) == 1)
+                    child.commitProcessExec(try .init(arguments: [], environment: []))
+                    #expect(child.hasProcessRootDirectory == (rootSlot != 4))
+                    #expect(try close.implementation(memory, [.i32(0)]) == badFD)
+                    memory.write([32, 0, 0, 0, 1, 0, 0, 0], at: 0)
+                    #expect(try read.implementation(memory, [.i32(4), .i32(0), .i32(1), .i32(8)]) == [.i32(0)])
+                    #expect(memory.read(count: 1, at: 32) == Array("a".utf8))
+                    #expect(try read.implementation(memory, [.i32(9), .i32(0), .i32(1), .i32(8)]) == [.i32(0)])
+                    #expect(memory.read(count: 1, at: 32) == Array("b".utf8))
+                    #expect(try prestat.implementation(memory, [.i32(4), .i32(0), .i32(1)]) == badFD)
+                    let selector = WASIBridgeToHost.processRootSelector
+                    if rootSlot == 4 {
+                        #expect(try fdstat.implementation(memory, [.i32(selector), .i32(64)]) == badFD)
+                        memory.write(Array("file".utf8), at: 0)
+                        #expect(try stat.implementation(memory, [.i32(selector), .i32(0), .i32(0), .i32(4), .i32(64)]) == badFD)
+                        #expect(throws: WASIAbi.Errno.ENOTDIR) {
+                            try child.changeProcessDirectory(directory: 4, path: ".")
+                        }
+                    } else {
+                        try #require(prestat.implementation(memory, [.i32(rootSlot), .i32(0), .i32(1)]) == badFD)
+                        #expect(try close.implementation(memory, [.i32(rootSlot)]) == badFD)
+                        #expect(try read.implementation(memory, [.i32(rootSlot), .i32(0), .i32(1), .i32(8)]) == badFD)
+                        let renumber = try #require(functions["fd_renumber"])
+                        #expect(try renumber.implementation(memory, [.i32(4), .i32(rootSlot)]) == badFD)
+                        #expect(throws: WASIAbi.Errno.EBADF) { try child.duplicateProcessDescriptor(4, to: rootSlot) }
+                        #expect(throws: WASIAbi.Errno.EBADF) { try child.processDescriptorFlags(rootSlot, value: 1) }
+                        for directory in [rootSlot, UInt32(Int32.max)] {
+                            try #require(fdstat.implementation(memory, [.i32(directory), .i32(64)]) == [.i32(0)])
+                            let info = try WASIAbi.FdStat.readFromGuest(.init(offset: 64), in: memory)
+                            #expect(info.fsFileType == .DIRECTORY)
+                            #expect(info.fsFlags.isEmpty)
+                            #expect(info.fsRightsBase == .DIRECTORY_BASE_RIGHTS)
+                            #expect(info.fsRightsInheriting == .DIRECTORY_INHERITING_RIGHTS)
+                        }
+                        try child.changeProcessDirectory(directory: rootSlot, path: ".")
+                        memory.write(Array("file".utf8), at: 0)
+                        #expect(try stat.implementation(memory, [.i32(rootSlot), .i32(0), .i32(0), .i32(4), .i32(64)]) == [.i32(0)])
+                        let open = try #require(functions["path_open"])
+                        try #require(
+                            open.implementation(
+                                memory,
+                                [
+                                    .i32(rootSlot), .i32(0), .i32(0), .i32(4), .i32(0), .i64(WASIAbi.Rights.FD_READ.rawValue),
+                                    .i64(0), .i32(0), .i32(64),
+                                ]) == [.i32(0)])
+                        let opened = memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+                        #expect(try close.implementation(memory, [.i32(opened)]) == [.i32(0)])
+                        for path in ["..", "escape"] {
+                            #expect(throws: WASIAbi.Errno.EPERM) {
+                                try child.changeProcessDirectory(directory: rootSlot, path: path)
+                            }
+                        }
+                    }
+                    for slot in UInt32(3)...9 {
+                        #expect(try close.implementation(memory, [.i32(slot)]) == [.i32(0)])
+                        #expect(try close.implementation(memory, [.i32(slot)]) == badFD)
+                    }
+                }
+            }
+        }
+
+        @Test(arguments: [false, true], [false, true])
+        func legacyHighSlotRoundTripsAsAnOrdinaryDescriptor(exact: Bool, directory: Bool) throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let file = root.appendingPathComponent("file")
+            try Data([42]).write(to: file)
+            let native = Darwin.open(directory ? root.path : file.path, O_RDONLY | O_CLOEXEC)
+            try #require(native >= 0)
+            defer { _ = Darwin.close(native) }
+            let high = UInt32(Int32.max - 1)
+            let grant = WASIBridgeToHost.InheritedDescriptor(
+                descriptor: native, slot: high, closeOnExec: !directory, kind: directory ? .directory(preopen: "/") : .file)
+            let configuration: WASIBridgeToHost.FileSystemOptions = exact ? .host() : .host().withStdio()
+            let parent = try WASIBridgeToHost(fileSystem: configuration)
+            let child = try WASIBridgeToHost(fileSystem: configuration)
+            try child.runAndClose { child in
+                try parent.runAndClose { parent in
+                    if exact {
+                        try parent.installExactProcessDescriptors([grant])
+                        try parent.withExactProcessDescriptors { records in
+                            try #require(records.map(\.slot) == [high])
+                            try child.installExactProcessDescriptors(records)
+                        }
+                    } else {
+                        try parent.installInheritedProcessDescriptors([grant])
+                        try parent.withExtraProcessDescriptors { records in
+                            try #require(records.map(\.slot) == [high])
+                            try child.installInheritedProcessDescriptors(records)
+                        }
+                    }
+                    #expect(!parent.hasProcessRootDirectory)
+                }
+                #expect(!child.hasProcessRootDirectory)
+                #expect(try child.processDescriptorFlags(high, value: -1) == (directory ? 0 : 1))
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = child.hostFunctions(
+                    capabilities: [.stdio, .fileSystem], stubUnlinked: false)
+                let fdstat = try #require(functions["fd_fdstat_get"])
+                let close = try #require(functions["fd_close"])
+                let pathStat = try #require(functions["path_filestat_get"])
+                let prestat = try #require(functions["fd_prestat_dir_name"])
+                let memory = TestSupport.TestGuestMemory()
+                let ok: [Value] = [.i32(0)]
+                let badFD: [Value] = [.i32(UInt32(WASIAbi.Errno.EBADF.rawValue))]
+                let notDir: [Value] = [.i32(UInt32(WASIAbi.Errno.ENOTDIR.rawValue))]
+                try #require(fdstat.implementation(memory, [.i32(high), .i32(64)]) == ok)
+                let info = try WASIAbi.FdStat.readFromGuest(.init(offset: 64), in: memory)
+                #expect(info.fsFileType == (directory ? .DIRECTORY : .REGULAR_FILE))
+                #expect(try child.processStat(at: high).st_mode & S_IFMT == (directory ? S_IFDIR : S_IFREG))
+                if directory {
+                    #expect(try prestat.implementation(memory, [.i32(high), .i32(32), .i32(1)]) == ok)
+                    #expect(memory.read(count: 1, at: 32) == Array("/".utf8))
+                }
+                memory.write(Array("file".utf8), at: 0)
+                #expect(try pathStat.implementation(memory, [.i32(high), .i32(0), .i32(0), .i32(4), .i32(64)]) == (directory ? ok : notDir))
+                try child.duplicateProcessDescriptor(high, to: 7)
+                try child.duplicateProcessDescriptor(high, to: high)
+                #expect(try child.processDescriptorFlags(high, value: -1) == (directory ? 0 : 1))
+                #expect(try close.implementation(memory, [.i32(high)]) == ok)
+                #expect(try fdstat.implementation(memory, [.i32(high), .i32(64)]) == badFD)
+                #expect(try child.duplicateProcessDescriptor(7, minimum: high) == Int32(high))
+                #expect(throws: WASIAbi.Errno.EMFILE) { try child.duplicateProcessDescriptor(7, minimum: high) }
+                try child.duplicateProcessDescriptor(7, to: high)
+                #expect(try child.processDescriptorFlags(high, value: -1) == 0)
+                #expect(try close.implementation(memory, [.i32(high)]) == ok)
+            }
+        }
+
+        @Test func processRootRequiresAValidExactGrant() throws {
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: base, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: base) }
+            let file = base.appendingPathComponent("file")
+            try Data().write(to: file)
+            let rootFD = Darwin.open(base.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = Darwin.close(rootFD) }
+            let fileFD = Darwin.open(file.path, O_RDONLY | O_CLOEXEC)
+            try #require(fileFD >= 0)
+            defer { _ = Darwin.close(fileFD) }
+            let selector = WASIBridgeToHost.processRootSelector
+            let recordSlot = WASIBridgeToHost.processRootRecordSlot
+            let root = WASIBridgeToHost.InheritedDescriptor(
+                descriptor: rootFD, slot: recordSlot, closeOnExec: false, kind: .directory(preopen: "/"))
+            let ordinary = WASIBridgeToHost.InheritedDescriptor(
+                descriptor: rootFD, slot: selector, closeOnExec: false, kind: .directory(preopen: "/"))
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                #expect(throws: WASIAbi.Errno.EINVAL) { try bridge.installInheritedProcessDescriptors([root]) }
+                for records in [[root, ordinary], [ordinary, root], [root, root]] {
+                    #expect(throws: WASIAbi.Errno.EINVAL) { try bridge.installExactProcessDescriptors(records) }
+                }
+                #expect(throws: WASIAbi.Errno.EINVAL) {
+                    try bridge.installExactProcessDescriptors([
+                        .init(descriptor: rootFD, slot: recordSlot, closeOnExec: true, kind: .directory(preopen: "/"))
+                    ])
+                }
+                #expect(throws: WASIAbi.Errno.ENOTDIR) {
+                    try bridge.installExactProcessDescriptors([
+                        root, .init(descriptor: fileFD, slot: 3, closeOnExec: false, kind: .directory(preopen: nil)),
+                    ])
+                }
+                #expect(!bridge.hasProcessRootDirectory)
+                try bridge.installExactProcessDescriptors([root])
+                #expect(bridge.hasProcessRootDirectory)
+                #expect(throws: WASIAbi.Errno.EINVAL) { try bridge.installInheritedProcessDescriptors([ordinary]) }
+            }
+            #expect(fcntl(rootFD, F_GETFD) >= 0)
+            #expect(!bridge.hasProcessRootDirectory)
+        }
+
         @Test func inheritedPreopenPreservesTheLabelAndConfinesLookups() throws {
             let fm = FileManager.default
             let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
