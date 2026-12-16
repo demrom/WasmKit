@@ -1611,8 +1611,7 @@ final class WASIImplementation: Sendable {
         fdflags: WASIAbi.Fdflags
     ) throws -> WASIAbi.Fd {
         #if (os(macOS) || os(iOS)) && FileSystem
-            if oflags.isEmpty || oflags == .DIRECTORY,
-                let opened = try withProcessParentPath(
+            if let opened = try withProcessParentPath(
                     directory: dirFd, path: path,
                     { parent, remainder in
                         try fdTable.withLock { table in

@@ -526,12 +526,17 @@ extension WASIBridgeToHost {
             guard !path.isEmpty else { throw WASIAbi.Errno.ENOENT }
             guard !path.utf8.contains(0), mode <= 0o777 else { throw WASIAbi.Errno.EINVAL }
             guard !path.hasPrefix("/") else { throw WASIAbi.Errno.EPERM }
+            try underlying.fdTable.withLock { table in
+                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                guard table.usesDirectoryGrants else { throw WASIAbi.Errno.ENOTSUP }
+            }
             return try withProcessDirectory(at: slot, path: path) { directory, relative in
                 guard directory.confinesPaths else { throw WASIAbi.Errno.ENOTSUP }
-                try underlying.fdTable.withLock { table in
-                    guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
-                    guard table.usesDirectoryGrants else { throw WASIAbi.Errno.ENOTSUP }
-                    guard !needsSlot || table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                if needsSlot {
+                    try underlying.fdTable.withLock { table in
+                        guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                        guard table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                    }
                 }
                 return try body(directory, relative, .init(rawValue: CInt(mode)))
             }

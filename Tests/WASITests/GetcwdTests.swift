@@ -76,6 +76,16 @@ import WasmTypes
             #expect(throws: WASIAbi.Errno.EBADF) { try bridge.processWorkingDirectoryPath() }
         }
 
+        @Test func creationRequiresDirectoryGrantsBeforeSlotLookup() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.createProcessDirectory(directory: 9, path: "unavailable", mode: 0o700)
+                }
+            }
+        }
+
         @Test func parentLookupFollowsTheHeldCwdAcrossAncestorReplacement() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default
@@ -148,6 +158,21 @@ import WasmTypes
                     #expect(Darwin.read(fd, &byte, 1) == 1)
                     #expect(byte == 42)
                 }
+                func openForWrite(_ name: String, _ flags: WASIAbi.Oflags) throws {
+                    let bytes = Array(name.utf8)
+                    memory.write(bytes, at: 0)
+                    try #require(
+                        pathOpen.implementation(
+                            memory,
+                            [.i32(cwdSlot), .i32(1), .i32(0), .i32(UInt32(bytes.count)), .i32(UInt32(flags.rawValue)),
+                             .i64(WASIAbi.Rights.FD_WRITE.rawValue), .i64(0), .i32(0), .i32(64)]) == [.i32(0)])
+                }
+                try openForWrite("../marker", .TRUNC)
+                #expect(try Data(contentsOf: moved.appendingPathComponent("marker")).isEmpty)
+                #expect(try Data(contentsOf: parent.appendingPathComponent("marker")) == Data([99, 99]))
+                try openForWrite("../new", [.CREAT, .EXCL])
+                #expect(fm.fileExists(atPath: moved.appendingPathComponent("new").path))
+                #expect(!fm.fileExists(atPath: parent.appendingPathComponent("new").path))
                 try bridge.createProcessDirectory(directory: cwdSlot, path: "../out", mode: 0o700)
                 let file = try bridge.openProcessFile(
                     directory: cwdSlot, path: "../out/created", oflags: [.CREAT, .EXCL], accessMode: .write,
