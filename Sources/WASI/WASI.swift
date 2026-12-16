@@ -1475,6 +1475,18 @@ final class WASIImplementation: Sendable {
         dirFd: WASIAbi.Fd, flags: WASIAbi.LookupFlags, path: String
     ) throws -> WASIAbi.Filestat {
         NSLog("%@", "WK path_filestat_get: path = \(path) dirFd = \(dirFd)")
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if #available(macOS 26, iOS 26, *),
+                let attributes = try withProcessParentPath(
+                    directory: dirFd, path: path,
+                    { parent, remainder in
+                        try WASIBridgeToHost.confinedStat(
+                            directory: parent.rawValue, path: remainder, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
+                    })
+            {
+                return WASIAbi.Filestat(stat: FileDescriptor.Attributes(rawValue: attributes))
+            }
+        #endif
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.attributes(path: path, symlinkFollow: flags.contains(.SYMLINK_FOLLOW))
@@ -1585,7 +1597,7 @@ final class WASIImplementation: Sendable {
 
     /// Open a file or directory.
     ///
-    /// Lookup, open, and push share one `fdTable` lock scope: the new entry holds
+    /// Ordinary lookup, open, and push share one `fdTable` lock scope: the new entry holds
     /// non-Sendable existentials, so it must be built inside the closure to satisfy
     /// the lock's `sending` requirement. A full table is rejected before the open,
     /// so a successful open is never orphaned by a failing install.
@@ -1598,7 +1610,36 @@ final class WASIImplementation: Sendable {
         fsRightsInheriting: WASIAbi.Rights,
         fdflags: WASIAbi.Fdflags
     ) throws -> WASIAbi.Fd {
-        try fdTable.withLock { table in
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if oflags.isEmpty || oflags == .DIRECTORY,
+                let opened = try withProcessParentPath(
+                    directory: dirFd, path: path,
+                    { parent, remainder in
+                        try fdTable.withLock { table in
+                            guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                            guard table.hasCapacity else { throw WASIAbi.Errno.ENFILE }
+                        }
+                        var accessMode: FileAccessMode = []
+                        if fsRightsBase.contains(.FD_READ) { accessMode.insert(.read) }
+                        if fsRightsBase.contains(.FD_WRITE) { accessMode.insert(.write) }
+                        let entry = try HostFileSystem.openFile(
+                            in: DirEntry(preopenPath: nil, fd: parent, confinesPaths: true),
+                            path: remainder, oflags: oflags, accessMode: accessMode, fdflags: fdflags,
+                            symlinkFollow: dirFlags.contains(.SYMLINK_FOLLOW), beneathPermissions: .ownerReadWrite)
+                        do {
+                            return try fdTable.withLock { table in
+                                guard !table.isClosed else { throw WASIAbi.Errno.EBADF }
+                                return try table.push(entry)
+                            }
+                        } catch {
+                            throw CleanupFailure.preserving(error, cleanup: entry.asEntry().close)
+                        }
+                    })
+            {
+                return opened
+            }
+        #endif
+        return try fdTable.withLock { table in
             NSLog("%@", "WK path_open: path = \(path) oflags: \(oflags) fdflags: \(fdflags) dirFd: \(dirFd) fsRightsBase: \(fsRightsBase)")
             var legacyDirectory: (any WASIDir)?
             #if os(iOS)

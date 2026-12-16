@@ -76,6 +76,85 @@ import WasmTypes
             #expect(throws: WASIAbi.Errno.EBADF) { try bridge.processWorkingDirectoryPath() }
         }
 
+        @Test func parentLookupFollowsTheHeldCwdAcrossAncestorReplacement() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = fixture.appendingPathComponent("root")
+            let parent = root.appendingPathComponent("parent")
+            let moved = root.appendingPathComponent("moved")
+            try fm.createDirectory(at: parent.appendingPathComponent("cwd"), withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: fixture) }
+            try Data([42]).write(to: parent.appendingPathComponent("marker"))
+            try Data([99]).write(to: fixture.appendingPathComponent("marker"))
+            try fm.createSymbolicLink(atPath: parent.appendingPathComponent("escape").path, withDestinationPath: "../../marker")
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            let rootSlot = WASIBridgeToHost.processRootSelector
+            let cwdSlot = UInt32(Int32.max)
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [
+                        .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/")),
+                        .init(descriptor: rootFD, slot: 4, closeOnExec: false, kind: .directory(preopen: nil)),
+                    ],
+                    workingDirectory: rootFD)
+                try bridge.changeProcessDirectory(directory: rootSlot, path: "parent/cwd")
+                try bridge.changeProcessDirectory(directory: cwdSlot, path: "..")
+                #expect(try bridge.processWorkingDirectoryPath() == "/parent")
+                try bridge.changeProcessDirectory(directory: cwdSlot, path: "cwd")
+                try fm.moveItem(at: parent, to: moved)
+                try fm.createDirectory(at: parent.appendingPathComponent("cwd"), withIntermediateDirectories: true)
+                try Data([99, 99]).write(to: parent.appendingPathComponent("marker"))
+
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(capabilities: [.stdio, .fileSystem])
+                let pathOpen = try #require(functions["path_open"])
+                let pathStat = try #require(functions["path_filestat_get"])
+                let read = try #require(functions["fd_read"])
+                let memory = TestSupport.TestGuestMemory()
+                let path = Array("../marker".utf8)
+                memory.write(path, at: 0)
+                let pathLength = UInt32(path.count)
+                try #require(pathStat.implementation(memory, [.i32(cwdSlot), .i32(1), .i32(0), .i32(pathLength), .i32(64)]) == [.i32(0)])
+                let info = try WASIAbi.Filestat.readFromGuest(.init(offset: 64), in: memory)
+                #expect(info.size == 1)
+                try #require(
+                    pathOpen.implementation(
+                        memory,
+                        [.i32(cwdSlot), .i32(1), .i32(0), .i32(pathLength), .i32(0), .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(64)])
+                        == [.i32(0)])
+                let opened = memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+                memory.write([32, 0, 0, 0, 1, 0, 0, 0], at: 0)
+                try #require(read.implementation(memory, [.i32(opened), .i32(0), .i32(1), .i32(64)]) == [.i32(0)])
+                #expect(memory.read(count: 1, at: 32) == [42])
+
+                let denied: [Value] = [.i32(UInt32(WASIAbi.Errno.EPERM.rawValue))]
+                let escape = Array("../escape".utf8)
+                memory.write(escape, at: 0)
+                let escapeLength = UInt32(escape.count)
+                #expect(try pathStat.implementation(memory, [.i32(cwdSlot), .i32(1), .i32(0), .i32(escapeLength), .i32(64)]) == denied)
+                #expect(
+                    try pathOpen.implementation(
+                        memory,
+                        [.i32(cwdSlot), .i32(1), .i32(0), .i32(escapeLength), .i32(0), .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(64)])
+                        == denied)
+                #expect(try bridge.processStat(directory: cwdSlot, path: "../marker", symlinkFollow: true).st_size == 1)
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: cwdSlot, path: "../escape", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.changeProcessDirectory(directory: cwdSlot, path: "../../..") }
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.changeProcessDirectory(directory: 4, path: "..") }
+                try bridge.changeProcessDirectory(directory: cwdSlot, path: "./../")
+                #expect(try bridge.processWorkingDirectoryPath() == "/moved")
+
+                try bridge.changeProcessDirectory(directory: cwdSlot, path: "cwd")
+                try fm.moveItem(at: moved, to: fixture.appendingPathComponent("outside"))
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.changeProcessDirectory(directory: cwdSlot, path: "..") }
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: cwdSlot, path: "../marker", symlinkFollow: true) }
+            }
+        }
+
         @Test func refusesMissingUnrelatedMovedAndRemovedDirectories() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default

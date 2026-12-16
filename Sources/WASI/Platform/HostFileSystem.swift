@@ -60,7 +60,7 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
 
     static func openFile(
         in dirFd: DirEntry, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
-        fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, processCreationPermissions: FileDescriptor.FilePermissions? = nil
+        fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, beneathPermissions: FileDescriptor.FilePermissions? = nil
     ) throws -> FdEntry {
         let hostFd = try dirFd.openFile(
             symlinkFollow: symlinkFollow,
@@ -68,7 +68,7 @@ final class HostFileSystem: FileSystemImplementation, Sendable {
             oflags: oflags,
             accessMode: accessMode,
             fdflags: fdflags,
-            processCreationPermissions: processCreationPermissions
+            beneathPermissions: beneathPermissions
         )
 
         #if os(iOS)

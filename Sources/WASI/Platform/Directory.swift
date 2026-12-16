@@ -36,7 +36,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
         oflags: WASIAbi.Oflags,
         accessMode: FileAccessMode,
         fdflags: WASIAbi.Fdflags,
-        processCreationPermissions: FileDescriptor.FilePermissions? = nil
+        beneathPermissions: FileDescriptor.FilePermissions? = nil
     ) throws -> FileDescriptor {
         var options: FileDescriptor.OpenOptions = []
         if !symlinkFollow {
@@ -147,10 +147,10 @@ extension DirEntry: WASIDir, FdWASIEntry {
         #endif
         if confinesPaths { options.insert(.closeOnExec) }
         #if (os(macOS) || os(iOS)) && FileSystem
-            if let processCreationPermissions {
+            if let beneathPermissions {
                 guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
                 if fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
-                return try fd.openBeneath(at: path, mode, options: options, permissions: processCreationPermissions)
+                return try fd.openBeneath(at: path, mode, options: options, permissions: beneathPermissions)
             }
         #endif
         return try SandboxPrimitives.openAt(
