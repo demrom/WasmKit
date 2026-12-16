@@ -1,6 +1,7 @@
 #if (os(macOS) || os(iOS)) && FileSystem
     import Darwin
     import Foundation
+    import Synchronization
     import Testing
 
     @_spi(WASIPlatform) import WASI
@@ -13,7 +14,22 @@
             return attributes.st_mode & 0o7777
         }
 
-        private func openGuestFile(_ path: String, in bridge: WASIBridgeToHost, rights: WASIAbi.Rights) throws -> UInt32 {
+        private func nativeCreationMode(in root: URL, mode: mode_t, directory: Bool = false) throws -> mode_t {
+            let url = root.appendingPathComponent(UUID().uuidString)
+            if directory {
+                try #require(mkdir(url.path, mode) == 0)
+            } else {
+                let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, mode)
+                try #require(fd >= 0)
+                _ = close(fd)
+            }
+            defer { try? FileManager.default.removeItem(at: url) }
+            return try permissions(url)
+        }
+
+        private func openGuestFile(
+            _ path: String, in bridge: WASIBridgeToHost, rights: WASIAbi.Rights, flags: WASIAbi.Oflags = []
+        ) throws -> UInt32 {
             let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
                 capabilities: [.fileSystem], stubUnlinked: false)
             let open = try #require(functions["path_open"])
@@ -23,11 +39,484 @@
                 open.implementation(
                     memory,
                     [
-                        .i32(3), .i32(0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(0),
+                        .i32(3), .i32(0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(UInt32(flags.rawValue)),
                         .i64(rights.rawValue), .i64(0), .i32(0), .i32(64),
                     ]) == [.i32(0)])
             return memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
         }
+
+        @Test func snapshotsHeldAndConfinedPathMetadata() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            let cwd = root.appendingPathComponent("cwd")
+            try fm.createDirectory(at: cwd, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+            let file = cwd.appendingPathComponent("key")
+            try Data("original".utf8).write(to: file)
+            try #require(chmod(file.path, 0o600) == 0)
+            let outside = base.appendingPathComponent("outside")
+            try Data().write(to: outside)
+            try fm.createSymbolicLink(atPath: cwd.appendingPathComponent("link").path, withDestinationPath: "key")
+            try fm.createSymbolicLink(atPath: cwd.appendingPathComponent("escape").path, withDestinationPath: "../../outside")
+            try fm.createSymbolicLink(atPath: cwd.appendingPathComponent("up").path, withDestinationPath: "../..")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dir-link").path, withDestinationPath: "cwd")
+            let fileFD = open(file.path, O_RDONLY | O_CLOEXEC)
+            try #require(fileFD >= 0)
+            defer { _ = close(fileFD) }
+            let cwdFD = open(cwd.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(cwdFD >= 0)
+            defer { _ = close(cwdFD) }
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            let rootSelector = WASIBridgeToHost.processRootSelector
+            let cwdSelector = UInt32(Int32.max)
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [
+                        .init(descriptor: cwdFD, slot: 3, closeOnExec: false, kind: .directory(preopen: nil)),
+                        .init(descriptor: fileFD, slot: 5, closeOnExec: false),
+                        .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/")),
+                    ], workingDirectory: cwdFD)
+                try fm.moveItem(at: file, to: cwd.appendingPathComponent("saved"))
+                try Data("new".utf8).write(to: file)
+                let held = try bridge.processStat(at: 5)
+                #expect(held.st_mode == S_IFREG | 0o600)
+                #expect(held.st_size == 8)
+                #expect(held.st_uid == geteuid())
+                #expect(try bridge.processStat(at: 3).st_mode & S_IFMT == S_IFDIR)
+                #expect(throws: WASIAbi.Errno.EBADF) { try bridge.processStat(at: rootSelector) }
+
+                let throughLink = try bridge.processStat(directory: cwdSelector, path: "link", symlinkFollow: true)
+                let fromRoot = try bridge.processStat(directory: rootSelector, path: "cwd/key", symlinkFollow: false)
+                #expect(throughLink.st_dev == fromRoot.st_dev && throughLink.st_ino == fromRoot.st_ino)
+                #expect(fromRoot.st_size == 3 && fromRoot.st_ino != held.st_ino)
+                #expect(try bridge.processStat(directory: 3, path: "link", symlinkFollow: false).st_mode & S_IFMT == S_IFLNK)
+                #expect(try bridge.processStat(directory: rootSelector, path: "dir-link/", symlinkFollow: false).st_mode & S_IFMT == S_IFDIR)
+                #expect(try bridge.processStat(directory: cwdSelector, path: "escape", symlinkFollow: false).st_mode & S_IFMT == S_IFLNK)
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: cwdSelector, path: "escape", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.ENOTDIR) { try bridge.processStat(directory: 5, path: ".", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.ENOENT) { try bridge.processStat(directory: 3, path: "", symlinkFollow: true) }
+                #expect(throws: WASIAbi.Errno.EINVAL) { try bridge.processStat(directory: 3, path: "key\0suffix", symlinkFollow: true) }
+                for path in ["../../outside", "up/outside", outside.path] {
+                    #expect(throws: WASIAbi.Errno.EPERM) { try bridge.processStat(directory: 3, path: path, symlinkFollow: false) }
+                }
+
+                let child = try WASIBridgeToHost(fileSystem: .host())
+                try child.runAndClose { child in
+                    try bridge.withExactProcessSnapshot { entries, workingDirectory in
+                        try child.installExactProcessDescriptors(entries, workingDirectory: #require(workingDirectory))
+                    }
+                    let inherited = try child.processStat(at: 5)
+                    #expect(inherited.st_ino == held.st_ino && inherited.st_dev == held.st_dev)
+                    #expect(inherited.st_uid == held.st_uid && inherited.st_gid == held.st_gid && inherited.st_mode == held.st_mode)
+                    let childRoot = try child.processStat(directory: rootSelector, path: "cwd/key", symlinkFollow: true)
+                    #expect(childRoot.st_ino == fromRoot.st_ino && childRoot.st_dev == fromRoot.st_dev)
+                }
+            }
+            let withStdio = try WASIBridgeToHost(fileSystem: .host().withStdio(stdin: fileFD, stdout: fileFD, stderr: fileFD))
+            try withStdio.runAndClose { bridge in
+                let stdin = try bridge.processStat(at: 0)
+                #expect(stdin.st_size == 8)
+                #expect(stdin.st_mode & S_IFMT == S_IFREG)
+            }
+        }
+
+        @Test func confinedCreationKeepsPrivateDefaultModes() throws {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                _ = try openGuestFile("key", in: bridge, rights: .FD_WRITE, flags: [.CREAT, .EXCL])
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
+                    capabilities: [.fileSystem], stubUnlinked: false)
+                let mkdir = try #require(functions["path_create_directory"])
+                let memory = TestSupport.TestGuestMemory()
+                memory.write(Array("keys".utf8), at: 0)
+                try #require(mkdir.implementation(memory, [.i32(3), .i32(0), .i32(4)]) == [.i32(0)])
+                let fileMode = try nativeCreationMode(in: root, mode: 0o600)
+                let directoryMode = try nativeCreationMode(in: root, mode: 0o700, directory: true)
+                #expect(try permissions(root.appendingPathComponent("key")) == fileMode)
+                #expect(try permissions(root.appendingPathComponent("keys")) == directoryMode)
+            }
+        }
+
+        @Test func processCreationUsesEffectiveModesWithoutChangingExistingModes() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: base) }
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dangling").path, withDestinationPath: "target")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("escape").path, withDestinationPath: "..")
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+            let selector = WASIBridgeToHost.processRootSelector
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [.init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    workingDirectory: rootFD)
+                func create(_ path: String, flags: WASIAbi.Oflags, follow: Bool = true, mode: UInt32 = 0o600) throws -> UInt32 {
+                    try bridge.openProcessFile(
+                        directory: selector, path: path, oflags: flags, accessMode: .write,
+                        fdflags: [.APPEND, .NONBLOCK], symlinkFollow: follow, mode: mode)
+                }
+                let requestedFileMode: UInt32 = 0o666 & ~0o027
+                let fileMode = try nativeCreationMode(in: root, mode: mode_t(requestedFileMode))
+                let fd = try create("key", flags: [.CREAT, .EXCL], mode: requestedFileMode)
+                #expect(try bridge.processStat(at: fd).st_mode & 0o7777 == fileMode)
+                let hostCopy = try bridge.duplicateProcessFileDescriptor(at: fd)
+                defer { _ = close(hostCopy) }
+                let status = fcntl(hostCopy, F_GETFL)
+                #expect(status & (O_ACCMODE | O_APPEND | O_NONBLOCK) == O_WRONLY | O_APPEND | O_NONBLOCK)
+                let file = root.appendingPathComponent("key")
+                try Data("before truncation".utf8).write(to: file)
+                let reopened = try create("key", flags: [.CREAT, .TRUNC], mode: 0o400)
+                #expect(try bridge.processStat(at: reopened).st_size == 0)
+                #expect(try permissions(file) == fileMode)
+                #expect(throws: WASIAbi.Errno.EEXIST) { try create("dangling", flags: [.CREAT, .EXCL]) }
+                #expect(throws: WASIAbi.Errno.ELOOP) { try create("dangling", flags: .CREAT, follow: false) }
+                #expect(!fm.fileExists(atPath: root.appendingPathComponent("target").path))
+                _ = try create("dangling", flags: .CREAT)
+                let targetMode = try nativeCreationMode(in: root, mode: 0o600)
+                #expect(try permissions(root.appendingPathComponent("target")) == targetMode)
+                #expect(throws: WASIAbi.Errno.EPERM) { try create("escape/outside", flags: .CREAT) }
+                #expect(throws: WASIAbi.Errno.EINVAL) { try create("special", flags: .CREAT, mode: 0o4600) }
+                #expect(throws: WASIAbi.Errno.EINVAL) { try create("directory", flags: [.CREAT, .DIRECTORY]) }
+                #expect(throws: WASIAbi.Errno.ENOTSUP) {
+                    try bridge.openProcessFile(
+                        directory: selector, path: "unsupported-sync", oflags: .CREAT, accessMode: .write,
+                        fdflags: .RSYNC, symlinkFollow: true, mode: 0o600)
+                }
+                #expect(!fm.fileExists(atPath: root.appendingPathComponent("unsupported-sync").path))
+
+                let requestedDirectoryMode: UInt32 = 0o777 & ~0o027
+                let directoryMode = try nativeCreationMode(in: root, mode: mode_t(requestedDirectoryMode), directory: true)
+                try bridge.createProcessDirectory(directory: UInt32(Int32.max), path: "keys/", mode: requestedDirectoryMode)
+                #expect(throws: WASIAbi.Errno.EEXIST) { try bridge.createProcessDirectory(directory: selector, path: "keys", mode: 0o700) }
+                #expect(try permissions(root.appendingPathComponent("keys")) == directoryMode)
+                #expect(throws: WASIAbi.Errno.EPERM) { try bridge.createProcessDirectory(directory: selector, path: "escape/outside", mode: 0o700) }
+                #expect(!fm.fileExists(atPath: base.appendingPathComponent("outside").path))
+            }
+        }
+
+        @Test(arguments: [
+            (WASIAbi.Fdflags.DSYNC, O_DSYNC),
+            (WASIAbi.Fdflags.SYNC, O_SYNC),
+            (WASIAbi.Fdflags([.DSYNC, .SYNC]), O_DSYNC | O_SYNC),
+        ])
+        func processCreationPreservesNativeSyncFlags(fdflags: WASIAbi.Fdflags, nativeFlags: CInt) throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            let mode: mode_t = 0o640
+            let native = openat(rootFD, "native", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_RESOLVE_BENEATH | nativeFlags, mode)
+            try #require(native >= 0)
+            defer { _ = close(native) }
+            let statusMask = O_ACCMODE | O_DSYNC | O_SYNC
+            let nativeStatus = fcntl(native, F_GETFL)
+            try #require(nativeStatus >= 0)
+            #expect(nativeStatus & statusMask == O_WRONLY | nativeFlags)
+            let nativeMode = try permissions(root.appendingPathComponent("native"))
+
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [.init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    workingDirectory: rootFD)
+                let fd = try bridge.openProcessFile(
+                    directory: WASIBridgeToHost.processRootSelector, path: "log",
+                    oflags: [.CREAT, .EXCL], accessMode: .write, fdflags: fdflags, symlinkFollow: true, mode: UInt32(mode))
+                #expect(try bridge.processStat(at: fd).st_mode & 0o7777 == nativeMode)
+                let hostCopy = try bridge.duplicateProcessFileDescriptor(at: fd)
+                defer { _ = close(hostCopy) }
+                let status = fcntl(hostCopy, F_GETFL)
+                try #require(status >= 0)
+                #expect(status & statusMask == nativeStatus & statusMask)
+            }
+        }
+
+        @Test func processMkdirNeedsSearchAndWriteWithoutReadPermission() throws {
+            guard #available(macOS 26, iOS 26, *), geteuid() != 0 else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let parent = root.appendingPathComponent("write-search")
+            let ancestor = root.appendingPathComponent("search")
+            let nested = ancestor.appendingPathComponent("write-search")
+            try fm.createDirectory(at: nested, withIntermediateDirectories: true)
+            defer {
+                _ = chmod(ancestor.path, 0o700)
+                _ = chmod(nested.path, 0o700)
+                _ = chmod(parent.path, 0o700)
+                try? fm.removeItem(at: root)
+            }
+            try fm.createDirectory(at: parent, withIntermediateDirectories: false)
+            try #require(chmod(parent.path, 0o300) == 0)
+            try #require(chmod(nested.path, 0o300) == 0)
+            try #require(chmod(ancestor.path, 0o100) == 0)
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+                ])
+                for path in ["write-search", "search/write-search"] {
+                    let control = "\(path)/native/"
+                    let guest = "\(path)/guest/"
+                    try #require(mkdirat(fd, control, 0o750) == 0)
+                    try bridge.createProcessDirectory(directory: 3, path: guest, mode: 0o750)
+                    #expect(try permissions(root.appendingPathComponent(guest)) == permissions(root.appendingPathComponent(control)))
+                }
+            }
+        }
+
+        @Test func processMkdirResolvesOnlyConfinedParents() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = fixture.appendingPathComponent("root")
+            let parent = root.appendingPathComponent("parent")
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: fixture) }
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("inside").path, withDestinationPath: "parent")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("outside").path, withDestinationPath: "..")
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("absolute").path, withDestinationPath: parent.path)
+            try fm.createSymbolicLink(atPath: root.appendingPathComponent("dangling").path, withDestinationPath: "missing")
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+                ])
+                try bridge.createProcessDirectory(directory: 3, path: "./inside//created///", mode: 0o700)
+                #expect(fm.fileExists(atPath: parent.appendingPathComponent("created").path))
+                let combiningName = "\u{0301}child"
+                try bridge.createProcessDirectory(directory: 3, path: "parent/\(combiningName)", mode: 0o700)
+                #expect(fm.fileExists(atPath: parent.appendingPathComponent(combiningName).path))
+                try bridge.createProcessDirectory(directory: 3, path: "parent/../local", mode: 0o700)
+                #expect(fm.fileExists(atPath: root.appendingPathComponent("local").path))
+                for (path, error): (String, WASIAbi.Errno) in [
+                    ("", .ENOENT), ("parent/absent/.", .ENOENT), ("dangling/child", .ENOENT),
+                    (".", .EEXIST), ("parent/.", .EEXIST), ("parent/../", .EEXIST),
+                    ("inside/", .EEXIST), ("dangling/", .EEXIST),
+                    ("../escaped", .EPERM), ("..", .EPERM), ("outside/escaped", .EPERM),
+                    ("absolute/rejected", .EPERM), ("/escaped", .EPERM), ("leaf\0suffix", .EINVAL),
+                ] {
+                    #expect(throws: error) { try bridge.createProcessDirectory(directory: 3, path: path, mode: 0o700) }
+                }
+                #expect(!fm.fileExists(atPath: fixture.appendingPathComponent("escaped").path))
+                #expect(!fm.fileExists(atPath: parent.appendingPathComponent("rejected").path))
+                #expect(!fm.fileExists(atPath: root.appendingPathComponent("missing").path))
+            }
+        }
+
+        private func requireWaitingThread(_ port: mach_port_t) throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            var waiting = false
+            repeat {
+                var info = thread_basic_info()
+                var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+                let status = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        thread_info(port, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+                    }
+                }
+                try #require(status == KERN_SUCCESS)
+                waiting = info.run_state == TH_STATE_WAITING || info.run_state == TH_STATE_UNINTERRUPTIBLE
+                if !waiting { Thread.sleep(forTimeInterval: 0.001) }
+            } while !waiting && ContinuousClock.now < deadline
+            try #require(waiting)
+        }
+
+        @Test func closingTheTableDoesNotWaitForFIFOOpen() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fifo = root.appendingPathComponent("fifo")
+            try #require(mkfifo(fifo.path, 0o600) == 0)
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.installExactProcessDescriptors([
+                .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+            ])
+            let started = DispatchSemaphore(value: 0)
+            let opened = DispatchGroup()
+            let closed = DispatchGroup()
+            let openerPort = Mutex<mach_port_t>(0)
+            let openResult = Mutex<Result<UInt32, any Error>?>(nil)
+            let closeResult = Mutex<Result<Void, any Error>?>(nil)
+
+            opened.enter()
+            Thread {
+                defer { opened.leave() }
+                let port = mach_thread_self()
+                defer { mach_port_deallocate(mach_task_self_, port) }
+                openerPort.withLock { $0 = port }
+                started.signal()
+                let result = Result {
+                    try bridge.openProcessFile(
+                        directory: 3, path: "fifo", oflags: .CREAT, accessMode: .read,
+                        fdflags: [], symlinkFollow: true, mode: 0o600)
+                }
+                openResult.withLock { $0 = result }
+            }.start()
+
+            func closeBridge() {
+                DispatchQueue.global().async(group: closed) {
+                    let result = Result { try bridge.close() }
+                    closeResult.withLock { $0 = result }
+                }
+            }
+
+            var closeStarted = false
+            var writer: CInt = -1
+            defer {
+                // A read/write peer can release a late opener even when no reader has arrived yet.
+                if writer < 0 { writer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC) }
+                if !closeStarted { closeBridge() }
+                _ = opened.wait(timeout: .now() + 5)
+                _ = closed.wait(timeout: .now() + 5)
+                if writer >= 0 { _ = close(writer) }
+            }
+            try #require(started.wait(timeout: .now() + 5) == .success)
+            let port = openerPort.withLock { $0 }
+            try requireWaitingThread(port)
+
+            closeBridge()
+            closeStarted = true
+            let closeBeforeWriter = closed.wait(timeout: .now() + 2)
+            // The kernel accepts a write-only nonblocking peer only once the reader is in open.
+            // A guest call that observes EBADF before entering the FIFO would leave this at ENXIO.
+            writer = open(fifo.path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+            try #require(writer >= 0)
+            try #require(opened.wait(timeout: .now() + 5) == .success)
+            try #require(closed.wait(timeout: .now() + 5) == .success)
+            #expect(closeBeforeWriter == .success)
+            try #require(closeResult.withLock { $0 }).get()
+            let result = try #require(openResult.withLock { $0 })
+            #expect(throws: WASIAbi.Errno.EBADF) { try result.get() }
+        }
+
+        #if os(macOS)
+            @Test func pendingCancellationClosesTheFIFOOpenDirectory() throws {
+                guard #available(macOS 26, *) else { return }
+                let fm = FileManager.default
+                let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                let root = fixture.appendingPathComponent("root")
+                let moved = fixture.appendingPathComponent("renamed")
+                try fm.createDirectory(at: root, withIntermediateDirectories: true)
+                defer { try? fm.removeItem(at: fixture) }
+                try #require(mkfifo(root.appendingPathComponent("fifo").path, 0o600) == 0)
+                let bridge = try WASIBridgeToHost(fileSystem: .host())
+                do {
+                    let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+                    try #require(fd >= 0)
+                    defer { _ = close(fd) }
+                    try bridge.installExactProcessDescriptors([
+                        .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+                    ])
+                }
+
+                try fm.moveItem(at: root, to: moved)
+                try fm.createDirectory(at: root, withIntermediateDirectories: false)
+                let fifo = moved.appendingPathComponent("fifo")
+                let nativeRoot = try TestSupport.realPath(moved.path)
+                let nativeFIFO = try TestSupport.realPath(fifo.path)
+                var handle: pthread_t?
+                try #require(
+                    pthread_create(
+                        &handle, nil,
+                        { data in
+                            let bridge = Unmanaged<WASIBridgeToHost>.fromOpaque(data).takeUnretainedValue()
+                            _ = try? bridge.openProcessFile(
+                                directory: 3, path: "fifo", oflags: .CREAT, accessMode: .read,
+                                fdflags: [], symlinkFollow: true, mode: 0o600)
+                            pthread_testcancel()
+                            return nil
+                        }, Unmanaged.passUnretained(bridge).toOpaque()) == 0)
+                let thread = try #require(handle)
+                let port = pthread_mach_thread_np(thread)
+                let address = UInt(bitPattern: thread)
+                let joined = DispatchGroup()
+                let result = Mutex<(code: CInt, canceled: Bool)?>(nil)
+                func joinThread() {
+                    DispatchQueue.global().async(group: joined) {
+                        withExtendedLifetime(bridge) {
+                            var value: UnsafeMutableRawPointer?
+                            let code = pthread_join(pthread_t(bitPattern: address)!, &value)
+                            // The entry point returns nil on its normal return path.
+                            result.withLock { $0 = (code, value != nil) }
+                        }
+                    }
+                }
+
+                let closed = DispatchGroup()
+                var joinStarted = false
+                var writer: CInt = -1
+                defer {
+                    if !joinStarted { joinThread() }
+                    if writer < 0, joined.wait(timeout: .now()) == .timedOut {
+                        writer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+                    }
+                    if joined.wait(timeout: .now() + 5) == .success { try? bridge.close() }
+                    _ = closed.wait(timeout: .now() + 5)
+                    if writer >= 0 { _ = close(writer) }
+                }
+                try requireWaitingThread(port)
+                try #require(pthread_cancel(thread) == 0)
+                joinThread()
+                joinStarted = true
+                // Closing before pairing also exercises cleanup of an uninstalled FIFO descriptor.
+                let closeError = Mutex<(any Error)?>(nil)
+                DispatchQueue.global().async(group: closed) {
+                    do { try bridge.close() } catch { closeError.withLock { $0 = error } }
+                }
+                try #require(closed.wait(timeout: .now() + 5) == .success)
+                try #require(closeError.withLock { $0 == nil })
+                writer = open(fifo.path, O_WRONLY | O_NONBLOCK | O_CLOEXEC)
+                #expect(writer >= 0)
+                try #require(joined.wait(timeout: .now() + 5) == .success)
+                let outcome = try #require(result.withLock { $0 })
+                #expect(outcome.code == 0)
+                #expect(outcome.canceled)
+                if writer >= 0 {
+                    _ = close(writer)
+                    writer = -1
+                }
+                let remaining = try TestSupport.openDescriptorPaths()
+                #expect(!remaining.contains(nativeRoot))
+                #expect(!remaining.contains(nativeFIFO))
+            }
+        #endif
 
         @Test func changesDirectoryPermissionsBeneathGuestRoot() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
@@ -52,6 +541,42 @@
                 try #require(permissions(root) == 0o755)
                 try bridge.setProcessPermissions(at: 50, mode: 0o700)
                 #expect(try permissions(root) == 0o700)
+            }
+        }
+
+        @Test func distinguishesDirectorySearchDenialFromAnEscape() throws {
+            guard #available(macOS 26, iOS 26, *), geteuid() != 0 else { return }
+            let fm = FileManager.default
+            let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = base.appendingPathComponent("root")
+            let home = root.appendingPathComponent("home")
+            try fm.createDirectory(at: home, withIntermediateDirectories: true)
+            defer {
+                _ = chmod(home.path, 0o700)
+                try? fm.removeItem(at: base)
+            }
+            try Data().write(to: home.appendingPathComponent("key"))
+            try Data().write(to: base.appendingPathComponent("outside"))
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let selector = WASIBridgeToHost.processRootSelector
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [.init(descriptor: fd, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    workingDirectory: fd)
+                try bridge.setProcessPermissions(directory: selector, path: "home", mode: 0)
+                for directory in [selector, UInt32(Int32.max)] {
+                    for symlinkFollow in [true, false] {
+                        #expect(throws: WASIAbi.Errno.EACCES) {
+                            try bridge.processStat(directory: directory, path: "home/key", symlinkFollow: symlinkFollow)
+                        }
+                        #expect(throws: WASIAbi.Errno.EPERM) {
+                            try bridge.processStat(directory: directory, path: "../outside", symlinkFollow: symlinkFollow)
+                        }
+                    }
+                }
             }
         }
 

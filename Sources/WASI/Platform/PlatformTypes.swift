@@ -155,7 +155,6 @@ extension WASIAbi.Errno {
 
     private init?(_platformErrno: SystemPackage.Errno) {
         switch _platformErrno {
-        case .permissionDenied: self = .EPERM
         case .notPermitted: self = .EPERM
         case .noSuchFileOrDirectory: self = .ENOENT
         case .noSuchProcess: self = .ESRCH
