@@ -160,6 +160,9 @@ extension DirEntry: WASIDir, FdWASIEntry {
             if let beneathPermissions {
                 guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
                 if fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
+                if options.contains(.create) {
+                    options.formUnion(fdflags.platformOpenOptions.intersection([.dataSync, .fileSync]))
+                }
                 return try fd.openBeneath(at: path, mode, options: options, permissions: beneathPermissions)
             }
         #endif

@@ -200,9 +200,10 @@
                 #expect(throws: WASIAbi.Errno.EINVAL) { try create("directory", flags: [.CREAT, .DIRECTORY]) }
                 #expect(throws: WASIAbi.Errno.ENOTSUP) {
                     try bridge.openProcessFile(
-                        directory: selector, path: "sync", oflags: .CREAT, accessMode: .write,
-                        fdflags: .SYNC, symlinkFollow: true, mode: 0o600)
+                        directory: selector, path: "unsupported-sync", oflags: .CREAT, accessMode: .write,
+                        fdflags: .RSYNC, symlinkFollow: true, mode: 0o600)
                 }
+                #expect(!fm.fileExists(atPath: root.appendingPathComponent("unsupported-sync").path))
 
                 let requestedDirectoryMode: UInt32 = 0o777 & ~0o027
                 let directoryMode = try nativeCreationMode(in: root, mode: mode_t(requestedDirectoryMode), directory: true)
@@ -211,6 +212,48 @@
                 #expect(try permissions(root.appendingPathComponent("keys")) == directoryMode)
                 #expect(throws: WASIAbi.Errno.EPERM) { try bridge.createProcessDirectory(directory: selector, path: "escape/outside", mode: 0o700) }
                 #expect(!fm.fileExists(atPath: base.appendingPathComponent("outside").path))
+            }
+        }
+
+        @Test(arguments: [
+            (WASIAbi.Fdflags.DSYNC, O_DSYNC),
+            (WASIAbi.Fdflags.SYNC, O_SYNC),
+            (WASIAbi.Fdflags([.DSYNC, .SYNC]), O_DSYNC | O_SYNC),
+        ])
+        func processCreationPreservesNativeSyncFlags(fdflags: WASIAbi.Fdflags, nativeFlags: CInt) throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            let mode: mode_t = 0o640
+            let native = openat(rootFD, "native", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_RESOLVE_BENEATH | nativeFlags, mode)
+            try #require(native >= 0)
+            defer { _ = close(native) }
+            let statusMask = O_ACCMODE | O_DSYNC | O_SYNC
+            let nativeStatus = fcntl(native, F_GETFL)
+            try #require(nativeStatus >= 0)
+            #expect(nativeStatus & statusMask == O_WRONLY | nativeFlags)
+            let nativeMode = try permissions(root.appendingPathComponent("native"))
+
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors(
+                    [.init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
+                    workingDirectory: rootFD)
+                let fd = try bridge.openProcessFile(
+                    directory: WASIBridgeToHost.processRootSelector, path: "log",
+                    oflags: [.CREAT, .EXCL], accessMode: .write, fdflags: fdflags, symlinkFollow: true, mode: UInt32(mode))
+                #expect(try bridge.processStat(at: fd).st_mode & 0o7777 == nativeMode)
+                let hostCopy = try bridge.duplicateProcessFileDescriptor(at: fd)
+                defer { _ = close(hostCopy) }
+                let status = fcntl(hostCopy, F_GETFL)
+                try #require(status >= 0)
+                #expect(status & statusMask == nativeStatus & statusMask)
             }
         }
 

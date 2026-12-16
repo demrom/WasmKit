@@ -470,7 +470,8 @@ extension WASIBridgeToHost {
                 !accessMode.isEmpty, accessMode.isSubset(of: [.read, .write]),
                 !oflags.contains(.TRUNC) || accessMode.contains(.write)
             else { throw WASIAbi.Errno.EINVAL }
-            guard fdflags.isSubset(of: [.APPEND, .NONBLOCK]) else { throw WASIAbi.Errno.ENOTSUP }
+            // Darwin supports O_DSYNC and O_SYNC at open time, but has no O_RSYNC.
+            guard fdflags.isSubset(of: [.APPEND, .NONBLOCK, .DSYNC, .SYNC]) else { throw WASIAbi.Errno.ENOTSUP }
             return try withProcessCreationDirectory(directory: slot, path: path, mode: mode, needsSlot: true) { directory, path, permissions in
                 let entry = try HostFileSystem.openFile(
                     in: directory, path: path, oflags: oflags, accessMode: accessMode,
