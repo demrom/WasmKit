@@ -15,6 +15,29 @@ extension SandboxPrimitives {
         return path.hasSuffix("/")
     }
 
+    #if (os(macOS) || os(iOS)) && FileSystem
+        @available(macOS 26, iOS 26, *)
+        static func openProcessParent(start: FileDescriptor, path: String, ignoreTrailingSlash: Bool = false) throws -> SplitPath {
+            // Split on the kernel separator byte so a slash next to a combining scalar
+            // can never reach a final-component syscall as part of the basename.
+            let bytes = path.utf8
+            let separator = UInt8(ascii: "/")
+            guard bytes.first != separator else { throw WASIAbi.Errno.EPERM }
+            guard !bytes.contains(0) else { throw WASIAbi.Errno.EINVAL }
+            let components = bytes.split(separator: separator)
+            guard let last = components.last else { throw WASIAbi.Errno.ENOENT }
+            let name = String(decoding: last, as: UTF8.self)
+            let namesExistingDirectory = name == "." || name == ".." || (!ignoreTrailingSlash && bytes.last == separator)
+            let parent = components.dropLast(namesExistingDirectory ? 0 : 1)
+                .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "/")
+            if parent.isEmpty {
+                return SplitPath(parentFd: start, basename: name, isTemporary: false)
+            }
+            let fd = FileDescriptor(rawValue: try WASIBridgeToHost.openProcessDirectory(beneath: start.rawValue, path: parent))
+            return SplitPath(parentFd: fd, basename: namesExistingDirectory ? "." : name, isTemporary: true)
+        }
+    #endif
+
     static func openParent(start: FileDescriptor, path: String) throws -> SplitPath {
         guard let (dirName, basename) = splitParent(path: path) else {
             throw WASIAbi.Errno.ENOENT

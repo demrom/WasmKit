@@ -194,6 +194,100 @@ import WasmTypes
             }
         }
 
+        @Test(arguments: [
+            "path_create_directory", "path_unlink_file", "path_remove_directory", "path_readlink", "path_rename",
+        ])
+        func preview1ParentOperationsUseTheOriginalAncestor(functionName: String) throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let root = fixture.appendingPathComponent("root")
+            let parent = root.appendingPathComponent("parent")
+            let moved = root.appendingPathComponent("moved")
+            try fm.createDirectory(at: parent.appendingPathComponent("cwd"), withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: fixture) }
+            let rootFD = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(rootFD >= 0)
+            defer { _ = close(rootFD) }
+
+            func makeEntries(in directory: URL, payload: UInt8) throws {
+                try fm.createDirectory(at: directory.appendingPathComponent("empty"), withIntermediateDirectories: false)
+                try Data([payload]).write(to: directory.appendingPathComponent("file"))
+                try fm.createSymbolicLink(atPath: directory.appendingPathComponent("link").path, withDestinationPath: "target-\(payload)")
+            }
+            try makeEntries(in: parent, payload: 42)
+            try makeEntries(in: fixture, payload: 99)
+            try fm.createSymbolicLink(atPath: parent.appendingPathComponent("escape").path, withDestinationPath: "../..")
+
+            let rootSelector = WASIBridgeToHost.processRootSelector
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: rootFD, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))
+                ])
+                try bridge.changeProcessDirectory(directory: rootSelector, path: "parent/cwd")
+                try fm.moveItem(at: parent, to: moved)
+                try fm.createDirectory(at: parent.appendingPathComponent("cwd"), withIntermediateDirectories: true)
+                try makeEntries(in: parent, payload: 99)
+
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(capabilities: [.fileSystem])
+                let operation = try #require(functions[functionName])
+                let memory = TestSupport.TestGuestMemory()
+                let ok: [Value] = [.i32(0)]
+                let denied: [Value] = [.i32(UInt32(WASIAbi.Errno.EPERM.rawValue))]
+                func call(_ path: String, destination: String = "../renamed", destinationFD: Value = .i32(UInt32(Int32.max)), sourceFD: Value = .i32(UInt32(Int32.max))) throws -> [Value] {
+                    let bytes = Array(path.utf8)
+                    memory.write(bytes, at: 0)
+                    var arguments: [Value] = [sourceFD, .i32(0), .i32(UInt32(bytes.count))]
+                    if functionName == "path_rename" {
+                        let target = Array(destination.utf8)
+                        memory.write(target, at: 256)
+                        arguments += [destinationFD, .i32(256), .i32(UInt32(target.count))]
+                    } else if functionName == "path_readlink" {
+                        arguments += [.i32(256), .i32(64), .i32(512)]
+                    }
+                    return try operation.implementation(memory, arguments)
+                }
+                let name: String
+                switch functionName {
+                case "path_create_directory": name = "out"
+                case "path_remove_directory": name = "empty"
+                case "path_readlink": name = "link"
+                default: name = "file"
+                }
+                #expect(try call("../../../\(name)") == denied)
+                #expect(try call("../escape/\(name)") == denied)
+                if functionName == "path_rename" {
+                    #expect(try call("../file", destination: "../../../renamed") == denied)
+                    #expect(try call("../file", destination: "../escape/renamed") == denied)
+                    #expect(try Data(contentsOf: moved.appendingPathComponent("file")) == Data([42]))
+                }
+                try #require(call("../\(name)") == ok)
+                switch functionName {
+                case "path_create_directory":
+                    #expect(fm.fileExists(atPath: moved.appendingPathComponent("out").path))
+                    #expect(!fm.fileExists(atPath: parent.appendingPathComponent("out").path))
+                case "path_rename":
+                    #expect(try Data(contentsOf: moved.appendingPathComponent("renamed")) == Data([42]))
+                    #expect(try Data(contentsOf: parent.appendingPathComponent("file")) == Data([99]))
+                    let rootSlot = Value.i32(rootSelector)
+                    try #require(call("../renamed", destination: "mixed", destinationFD: rootSlot) == ok)
+                    try #require(call("mixed", destination: "../restored", sourceFD: rootSlot) == ok)
+                    #expect(try Data(contentsOf: moved.appendingPathComponent("restored")) == Data([42]))
+                case "path_readlink":
+                    let count = try UnsafeGuestPointer<WASIAbi.Size>(offset: 512).read(from: memory)
+                    #expect(memory.read(count: Int(count), at: 256) == Array("target-42".utf8))
+                default:
+                    #expect(!fm.fileExists(atPath: moved.appendingPathComponent(name).path))
+                    #expect(fm.fileExists(atPath: parent.appendingPathComponent(name).path))
+                }
+                #expect(try Data(contentsOf: fixture.appendingPathComponent("file")) == Data([99]))
+                #expect(fm.fileExists(atPath: fixture.appendingPathComponent("empty").path))
+                #expect(!fm.fileExists(atPath: fixture.appendingPathComponent("out").path))
+                #expect(!fm.fileExists(atPath: fixture.appendingPathComponent("renamed").path))
+            }
+        }
+
         @Test func refusesMissingUnrelatedMovedAndRemovedDirectories() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default

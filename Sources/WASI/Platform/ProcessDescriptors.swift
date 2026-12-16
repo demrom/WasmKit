@@ -496,21 +496,9 @@ extension WASIBridgeToHost {
         #if (os(macOS) || os(iOS)) && FileSystem
             guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
             try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { directory, path, permissions in
-                // Split on the kernel's separator byte, including next to a combining scalar.
-                let separator = UInt8(ascii: "/")
-                guard path.utf8.first != separator else { throw WASIAbi.Errno.EPERM }
-                let components = path.utf8.split(separator: separator)
-                guard let last = components.last else { throw WASIAbi.Errno.ENOENT }
-                let name = String(decoding: last, as: UTF8.self)
-                let namesExistingDirectory = name == "." || name == ".."
-                let parent = components.dropLast(namesExistingDirectory ? 0 : 1)
-                    .map { String(decoding: $0, as: UTF8.self) }.joined(separator: "/")
-                if parent.isEmpty {
-                    try directory.fd.createDirectory(at: name, permissions: permissions)
-                } else {
-                    let parentFD = FileDescriptor(rawValue: try Self.openProcessDirectory(beneath: directory.fd.rawValue, path: parent))
-                    defer { try? parentFD.close() }
-                    try parentFD.createDirectory(at: namesExistingDirectory ? "." : name, permissions: permissions)
+                let leaf = try SandboxPrimitives.openProcessParent(start: directory.fd, path: path, ignoreTrailingSlash: true)
+                try leaf.withFields { parent, name in
+                    try parent.createDirectory(at: name, permissions: permissions)
                 }
             }
         #else
@@ -688,7 +676,7 @@ extension WASIBridgeToHost {
         }
 
         @available(macOS 26, iOS 26, *)
-        private static func openProcessDirectory(beneath directory: CInt, path: String) throws -> CInt {
+        static func openProcessDirectory(beneath directory: CInt, path: String) throws -> CInt {
             let fd = Darwin.openat(directory, path, O_SEARCH | O_CLOEXEC | O_RESOLVE_BENEATH)
             guard fd >= 0 else {
                 let error = errno

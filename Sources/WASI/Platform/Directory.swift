@@ -15,6 +15,7 @@ struct DirEntry {
     let fd: FileDescriptor
     var confinesPaths = false
     var isHostRoot = false
+    var usesProcessParentLookup = false
 }
 
 extension DirEntry: WASIDir, FdWASIEntry {
@@ -25,9 +26,18 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
     #endif
 
+    private func operationParent(path: String) throws -> SplitPath {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if #available(macOS 26, iOS 26, *), usesProcessParentLookup {
+                return try SandboxPrimitives.openProcessParent(start: fd, path: path)
+            }
+        #endif
+        return try SandboxPrimitives.openParent(start: fd, path: path)
+    }
+
     func readlink(atPath path: String) throws -> [UInt8] {
-        // Capability checking is owned by `SandboxPrimitives.readlinkAt`.
-        try SandboxPrimitives.readlinkAt(start: fd, path: path)
+        let leaf = try operationParent(path: path)
+        return try leaf.withFields(SandboxPrimitives.readlink)
     }
 
     func openFile(
@@ -192,7 +202,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func removeFile(atPath path: String) throws {
-        let result = try SandboxPrimitives.openParent(start: fd, path: path)
+        let result = try operationParent(path: path)
         try result.withFields { dir, basename in
             try dir.remove(at: basename, options: [])
         }
@@ -200,7 +210,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
 
     func removeDirectory(atPath path: String) throws {
         let path = SandboxPrimitives.stripDirSuffix(path)
-        let result = try SandboxPrimitives.openParent(start: fd, path: path)
+        let result = try operationParent(path: path)
         try result.withFields { dir, basename in
             try dir.remove(at: basename, options: .removeDirectory)
         }
@@ -217,7 +227,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
 
     private func renameParent(path: String) throws -> SplitPath {
         #if os(iOS)
-            if confinesPaths { return try SandboxPrimitives.openParent(start: fd, path: path) }
+            if confinesPaths { return try operationParent(path: path) }
             guard let (parent, basename) = splitParent(path: path) else {
                 throw WASIAbi.Errno.ENOENT
             }
@@ -231,7 +241,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
             )
             return SplitPath(parentFd: parentFd, basename: basename.string, isTemporary: true)
         #else
-            return try SandboxPrimitives.openParent(start: fd, path: path)
+            return try operationParent(path: path)
         #endif
     }
 
@@ -326,7 +336,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func createDirectory(atPath path: String) throws {
-        let result = try SandboxPrimitives.openParent(start: fd, path: path)
+        let result = try operationParent(path: path)
         try result.withFields { dir, basename in
             try dir.createDirectory(at: basename, permissions: .ownerReadWriteExecute)
         }

@@ -1450,8 +1450,19 @@ final class WASIImplementation: Sendable {
         }
     #endif
 
+    private func withProcessOperationDirectory<Result>(
+        fd: WASIAbi.Fd, path: String, _ body: (DirEntry, String) throws -> Result
+    ) throws -> Result? {
+        try withProcessParentPath(directory: fd, path: path) { parent, remainder in
+            try body(DirEntry(preopenPath: nil, fd: parent, confinesPaths: true, usesProcessParentLookup: true), remainder)
+        }
+    }
+
     /// Create a directory.
     func path_create_directory(dirFd: WASIAbi.Fd, path: String) throws {
+        if try withProcessOperationDirectory(fd: dirFd, path: path, { try $0.createDirectory(atPath: $1) }) != nil {
+            return
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.createDirectory(atPath: path)
@@ -1689,6 +1700,9 @@ final class WASIImplementation: Sendable {
             }
             return WASIAbi.Size(count)
         }
+        if let count = try withProcessOperationDirectory(fd: fd, path: path, { try copyLink($0.readlink(atPath: $1)) }) {
+            return count
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: fd) {
             return try copyLink(directory.readlink(atPath: path))
@@ -1721,6 +1735,9 @@ final class WASIImplementation: Sendable {
 
     /// Remove a directory.
     func path_remove_directory(dirFd: WASIAbi.Fd, path: String) throws {
+        if try withProcessOperationDirectory(fd: dirFd, path: path, { try $0.removeDirectory(atPath: $1) }) != nil {
+            return
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.removeDirectory(atPath: path)
@@ -1743,9 +1760,21 @@ final class WASIImplementation: Sendable {
         oldFd: WASIAbi.Fd, oldPath: String,
         newFd: WASIAbi.Fd, newPath: String
     ) throws {
-        let oldDirEntry = try directoryEntry(fd: oldFd)
-        let newDirEntry = try directoryEntry(fd: newFd)
-        try oldDirEntry.rename(from: oldPath, toDir: newDirEntry, to: newPath)
+        func rename(from source: any WASIDir, path: String) throws {
+            if try withProcessOperationDirectory(
+                fd: newFd, path: newPath,
+                {
+                    try source.rename(from: path, toDir: $0, to: $1)
+                }) != nil
+            {
+                return
+            }
+            try source.rename(from: path, toDir: directoryEntry(fd: newFd), to: newPath)
+        }
+        if try withProcessOperationDirectory(fd: oldFd, path: oldPath, { try rename(from: $0, path: $1) }) != nil {
+            return
+        }
+        try rename(from: directoryEntry(fd: oldFd), path: oldPath)
     }
 
     /// Create a symbolic link.
@@ -1782,6 +1811,9 @@ final class WASIImplementation: Sendable {
 
     /// Unlink a file.
     func path_unlink_file(dirFd: WASIAbi.Fd, path: String) throws {
+        if try withProcessOperationDirectory(fd: dirFd, path: path, { try $0.removeFile(atPath: $1) }) != nil {
+            return
+        }
         #if os(iOS)
         if let directory = try grantedDirectory(fd: dirFd) {
             return try directory.removeFile(atPath: path)
