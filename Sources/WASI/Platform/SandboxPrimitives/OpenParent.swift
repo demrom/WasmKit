@@ -3,16 +3,16 @@ extension SandboxPrimitives {
     /// This is used by rename operations to prevent paths like "foo/" from canonicalizing
     /// to "foo/." since these syscalls treat these differently.
     static func stripDirSuffix(_ path: String) -> String {
-        var path = path
-        while path.count > 1 && path.hasSuffix("/") {
-            path = String(path.dropLast())
-        }
-        return path
+        guard pathHasTrailingSlash(path) else { return path }
+        let bytes = path.utf8
+        // A POSIX separator can share a Swift Character with a preceding scalar.
+        guard let last = bytes.lastIndex(where: { $0 != UInt8(ascii: "/") }) else { return "/" }
+        return String(decoding: bytes[...last], as: UTF8.self)
     }
 
-    /// Check if a path has trailing slashes
+    /// Check if a path ends with a POSIX separator byte.
     static func pathHasTrailingSlash(_ path: String) -> Bool {
-        return path.hasSuffix("/")
+        path.utf8.last == UInt8(ascii: "/")
     }
 
     #if (os(macOS) || os(iOS)) && FileSystem

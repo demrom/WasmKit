@@ -278,6 +278,16 @@ import WasmTypes
                     try #require(call("../renamed", destination: "mixed", destinationFD: .i32(4)) == ok)
                     try #require(call("mixed", destination: "../restored", sourceFD: rootSlot) == ok)
                     #expect(try Data(contentsOf: moved.appendingPathComponent("restored")) == Data([42]))
+                    let source = "source\u{0600}"
+                    let destination = "destination\u{0600}"
+                    let sourceDirectory = moved.appendingPathComponent(source)
+                    try fm.createDirectory(at: sourceDirectory, withIntermediateDirectories: false)
+                    try Data([42]).write(to: sourceDirectory.appendingPathComponent("marker"))
+                    try #require(call("../\(source)///", destination: "../intermediate") == ok)
+                    try #require(call("../intermediate", destination: "../\(destination)/") == ok)
+                    #expect(try Data(contentsOf: moved.appendingPathComponent(destination).appendingPathComponent("marker")) == Data([42]))
+                    #expect(!fm.fileExists(atPath: sourceDirectory.path))
+                    #expect(!fm.fileExists(atPath: parent.appendingPathComponent(destination).path))
                 case "path_readlink":
                     let count = try UnsafeGuestPointer<WASIAbi.Size>(offset: 512).read(from: memory)
                     #expect(memory.read(count: Int(count), at: 256) == Array("target-42".utf8))
