@@ -353,6 +353,64 @@
             try #require(waiting)
         }
 
+        @Test func spawnRedirectDoesNotWaitForAFIFOPeer() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fifo = root.appendingPathComponent("fifo")
+            try #require(mkfifo(fifo.path, 0o600) == 0)
+            let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            defer { try? bridge.close() }
+            try bridge.installExactProcessDescriptors([
+                .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
+            ])
+
+            let done = DispatchGroup()
+            let result = Mutex<Result<Void, any Error>?>(nil)
+            DispatchQueue.global().async(group: done) {
+                let attempt = Result {
+                    let opened = try bridge.openSpawnFile(
+                        directory: 3, path: "fifo", oflags: [], accessMode: .read,
+                        fdflags: [], symlinkFollow: true, mode: 0, target: 0)
+                    _ = close(opened.descriptor)
+                }
+                result.withLock { $0 = attempt }
+            }
+            if done.wait(timeout: .now() + 2) != .success {
+                // Release a blocked open on a regressed runtime.
+                let peer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+                defer { if peer >= 0 { _ = close(peer) } }
+                _ = done.wait(timeout: .now() + 2)
+                Issue.record("spawn waited for a FIFO peer")
+            }
+            #expect(throws: WASIAbi.Errno.ENOTSUP) { try result.withLock { try $0?.get() } }
+
+            // A missing NONBLOCK flag must fail the assertion without hanging this test.
+            let peer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+            try #require(peer >= 0)
+            defer { _ = close(peer) }
+            let reader = try bridge.openSpawnFile(
+                directory: 3, path: "fifo", oflags: [], accessMode: .read,
+                fdflags: .NONBLOCK, symlinkFollow: true, mode: 0, target: 0)
+            defer { _ = close(reader.descriptor) }
+            let readerFlags = fcntl(reader.descriptor, F_GETFL)
+            try #require(readerFlags >= 0)
+            #expect(readerFlags & O_NONBLOCK != 0)
+
+            let log = try bridge.openSpawnFile(
+                directory: 3, path: "log", oflags: .CREAT, accessMode: .write,
+                fdflags: .APPEND, symlinkFollow: true, mode: 0o600, target: 1)
+            defer { _ = close(log.descriptor) }
+            let flags = fcntl(log.descriptor, F_GETFL)
+            try #require(flags >= 0)
+            #expect(flags & (O_APPEND | O_NONBLOCK) == O_APPEND)
+        }
+
         @Test func closingTheTableDoesNotWaitForFIFOOpen() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default

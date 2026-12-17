@@ -46,7 +46,8 @@ extension DirEntry: WASIDir, FdWASIEntry {
         oflags: WASIAbi.Oflags,
         accessMode: FileAccessMode,
         fdflags: WASIAbi.Fdflags,
-        beneathPermissions: FileDescriptor.FilePermissions? = nil
+        beneathPermissions: FileDescriptor.FilePermissions? = nil,
+        forSpawn: Bool = false
     ) throws -> FileDescriptor {
         var options: FileDescriptor.OpenOptions = []
         if !symlinkFollow {
@@ -162,8 +163,20 @@ extension DirEntry: WASIDir, FdWASIEntry {
         #if (os(macOS) || os(iOS)) && FileSystem
             if let beneathPermissions {
                 guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
-                if fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
-                return try fd.openBeneath(at: path, mode, options: options, permissions: beneathPermissions)
+                // A spawn action runs with cancellation masked. Never wait here
+                // for a FIFO peer. Inspect the opened descriptor, not the path.
+                if forSpawn || fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
+                let opened = try fd.openBeneath(at: path, mode, options: options, permissions: beneathPermissions)
+                guard forSpawn, !fdflags.contains(.NONBLOCK) else { return opened }
+                do {
+                    var info = stat()
+                    try valueOrErrno { fstat(opened.rawValue, &info) }
+                    guard info.st_mode & S_IFMT != S_IFIFO else { throw WASIAbi.Errno.ENOTSUP }
+                    try opened.setStatus(try opened.status().subtracting(.nonBlocking))
+                    return opened
+                } catch {
+                    throw CleanupFailure.preserving(error, cleanup: opened.close)
+                }
             }
         #endif
         return try SandboxPrimitives.openAt(

@@ -456,6 +456,8 @@ extension WASIBridgeToHost {
     /// Open a path under a held process directory without allocating a guest
     /// slot. The spawn caller owns the returned descriptor. It must keep
     /// cancellation disabled from the open through its descriptor handoff.
+    /// FIFO redirects require NONBLOCK. A writer without a reader can fail
+    /// with ENXIO before the opened descriptor is available for inspection.
     @_spi(WASIPlatform) public func openSpawnFile(
         directory slot: UInt32, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
         fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, mode: UInt32, target: UInt32
@@ -467,7 +469,7 @@ extension WASIBridgeToHost {
             return try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { directory, path, permissions in
                 let entry = try HostFileSystem.openFile(
                     in: directory, path: path, oflags: oflags, accessMode: accessMode,
-                    fdflags: fdflags, symlinkFollow: symlinkFollow, beneathPermissions: permissions)
+                    fdflags: fdflags, symlinkFollow: symlinkFollow, beneathPermissions: permissions, forSpawn: true)
                 switch entry {
                 case .directory(let opened as DirEntry):
                     return .init(descriptor: opened.fd.rawValue, slot: target, closeOnExec: false,
