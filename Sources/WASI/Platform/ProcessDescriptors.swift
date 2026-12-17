@@ -453,6 +453,37 @@ extension WASIBridgeToHost {
         }
     #endif
 
+    /// Open a path under a held process directory without allocating a guest
+    /// slot. The spawn caller owns the returned descriptor. It must keep
+    /// cancellation disabled from the open through its descriptor handoff.
+    @_spi(WASIPlatform) public func openSpawnFile(
+        directory slot: UInt32, path: String, oflags: WASIAbi.Oflags, accessMode: FileAccessMode,
+        fdflags: WASIAbi.Fdflags, symlinkFollow: Bool, mode: UInt32, target: UInt32
+    ) throws -> InheritedDescriptor {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
+            guard !oflags.contains(.TRUNC) || accessMode.contains(.write) else { throw WASIAbi.Errno.EINVAL }
+            guard fdflags.isSubset(of: [.APPEND, .NONBLOCK, .DSYNC, .SYNC]) else { throw WASIAbi.Errno.ENOTSUP }
+            return try withProcessCreationDirectory(directory: slot, path: path, mode: mode) { directory, path, permissions in
+                let entry = try HostFileSystem.openFile(
+                    in: directory, path: path, oflags: oflags, accessMode: accessMode,
+                    fdflags: fdflags, symlinkFollow: symlinkFollow, beneathPermissions: permissions)
+                switch entry {
+                case .directory(let opened as DirEntry):
+                    return .init(descriptor: opened.fd.rawValue, slot: target, closeOnExec: false,
+                                 kind: .directory(preopen: nil))
+                case .file(let opened as RegularFileEntry):
+                    return .init(descriptor: opened.fd.rawValue, slot: target, closeOnExec: false,
+                                 kind: .file, guestAccess: accessMode)
+                default:
+                    throw CleanupFailure.preserving(WASIAbi.Errno.ENOTSUP, cleanup: entry.asEntry().close)
+                }
+            }
+        #else
+            throw WASIAbi.Errno.ENOTSUP
+        #endif
+    }
+
     /// Atomically create or open a file beneath a granted directory. The caller
     /// supplies POSIX permission bits after applying the guest umask; the native
     /// umask may further restrict a newly created file.
