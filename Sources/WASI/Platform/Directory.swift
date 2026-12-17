@@ -4,10 +4,13 @@ import WasmTypes
 #if os(iOS)
     import Darwin
 
-    private typealias OpenWorkerNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
-    private let openWorkerNullDevice = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_null_device").map {
-        unsafeBitCast($0, to: OpenWorkerNullDevice.self)
-    }
+    private typealias OpenNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
+    private let openNullDevice: OpenNullDevice? = {
+        let global = UnsafeMutableRawPointer(bitPattern: -2)
+        // A worker must always use its broker, even if the request fails.
+        let symbol = dlsym(global, "herdr_worker_open_null_device") ?? dlsym(global, "ashell_scene_open_null_device")
+        return symbol.map { unsafeBitCast($0, to: OpenNullDevice.self) }
+    }()
 #endif
 
 struct DirEntry {
@@ -97,17 +100,17 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
-            // Exact workers can ask their broker for the fixed null device, not /dev.
+            // Both scene commands and workers can request only the fixed null device.
             // Shell write redirections use create/truncate or append; these flags
             // do not affect this device and are not passed to the broker.
             let nullOpenFlags: WASIAbi.Oflags = accessMode.contains(.write) ? [.CREAT, .TRUNC] : []
             let nullFdFlags: WASIAbi.Fdflags = accessMode.contains(.write) ? [.APPEND] : []
             if confinesPaths, preopenPath == "/", (path == "dev/null" || path == "/dev/null"),
-                oflags.isSubset(of: nullOpenFlags), fdflags.isSubset(of: nullFdFlags), let openWorkerNullDevice
+                oflags.isSubset(of: nullOpenFlags), fdflags.isSubset(of: nullFdFlags), let openNullDevice
             {
                 let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
                 var opened: CInt = -1
-                let error = openWorkerNullDevice(access, &opened)
+                let error = openNullDevice(access, &opened)
                 if error != 0 { throw _wasiError(fromErrno: error) }
                 guard opened >= 0 else { throw WASIAbi.Errno.EIO }
                 return FileDescriptor(rawValue: opened)
