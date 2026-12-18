@@ -7,6 +7,14 @@
     @_spi(WASIPlatform) import WASI
     import WasmTypes
 
+    #if os(iOS)
+        @_cdecl("ashell_scene_open_null_device")
+        public func testSceneOpenNullDevice(_ access: CInt, _ result: UnsafeMutablePointer<CInt>) -> CInt {
+            result.pointee = Darwin.open("/dev/null", access | O_CLOEXEC)
+            return result.pointee < 0 ? errno : 0
+        }
+    #endif
+
     @Suite struct ProcessPermissionsTests {
         private func permissions(_ url: URL) throws -> mode_t {
             var attributes = stat()
@@ -353,6 +361,55 @@
             try #require(waiting)
         }
 
+        #if os(iOS)
+            @Test func nonblockingSpawnRedirectUsesTheSceneNullDevice() throws {
+                guard #available(iOS 26, *) else { return }
+                let fm = FileManager.default
+                let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try fm.createDirectory(at: root.appendingPathComponent("dev"), withIntermediateDirectories: true)
+                defer { try? fm.removeItem(at: root) }
+                let fd = open(root.path, O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+                try #require(fd >= 0)
+                defer { _ = close(fd) }
+                let bridge = try WASIBridgeToHost(fileSystem: .host())
+                try bridge.runAndClose { bridge in
+                    try bridge.installExactProcessDescriptors(
+                        [.init(descriptor: fd, slot: WASIBridgeToHost.processRootRecordSlot, closeOnExec: false, kind: .directory(preopen: "/"))],
+                        workingDirectory: fd)
+                    try bridge.withExactProcessSnapshot { _, _ in
+                        for name in ["dev/null", "./dev/null", "dev//null", "dev/./null"] {
+                            #expect(throws: WASIAbi.Errno.EEXIST) {
+                                let created = try bridge.openSpawnFile(
+                                    directory: WASIBridgeToHost.processRootSelector, path: name, oflags: [.CREAT, .EXCL],
+                                    accessMode: .write, fdflags: [], symlinkFollow: true, mode: 0o600, target: 1)
+                                _ = close(created.descriptor)
+                            }
+                            #expect(!fm.fileExists(atPath: root.appendingPathComponent("dev/null").path))
+                            let opened = try bridge.openSpawnFile(
+                                directory: WASIBridgeToHost.processRootSelector, path: name, oflags: [],
+                                accessMode: .read, fdflags: .NONBLOCK, symlinkFollow: true, mode: 0, target: 0)
+                            defer { _ = close(opened.descriptor) }
+                            let flags = fcntl(opened.descriptor, F_GETFL)
+                            try #require(flags >= 0)
+                            #expect(flags & O_NONBLOCK != 0)
+                            var byte: UInt8 = 0
+                            let count = Darwin.read(opened.descriptor, &byte, 1)
+                            #expect(count == 0)
+
+                        }
+
+                        let output = try bridge.openSpawnFile(
+                            directory: WASIBridgeToHost.processRootSelector, path: "dev/null", oflags: .CREAT,
+                            accessMode: .write, fdflags: [.APPEND, .NONBLOCK], symlinkFollow: true, mode: 0o600, target: 1)
+                        defer { _ = close(output.descriptor) }
+                        let outputFlags = fcntl(output.descriptor, F_GETFL)
+                        try #require(outputFlags >= 0)
+                        #expect(outputFlags & (O_APPEND | O_NONBLOCK) == (O_APPEND | O_NONBLOCK))
+                    }
+                }
+            }
+        #endif
+
         @Test func spawnRedirectDoesNotWaitForAFIFOPeer() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default
@@ -370,45 +427,95 @@
                 .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: nil))
             ])
 
-            let done = DispatchGroup()
-            let result = Mutex<Result<Void, any Error>?>(nil)
-            DispatchQueue.global().async(group: done) {
-                let attempt = Result {
+            func checkRejectedFIFO(_ access: FileAccessMode, target: UInt32) throws {
+                let done = DispatchGroup()
+                let result = Mutex<Result<Void, any Error>?>(nil)
+                DispatchQueue.global().async(group: done) {
+                    let attempt = Result {
+                        try bridge.withExactProcessSnapshot { _, _ in
+                            let opened = try bridge.openSpawnFile(
+                                directory: 3, path: "fifo", oflags: [], accessMode: access,
+                                fdflags: [], symlinkFollow: true, mode: 0, target: target)
+                            _ = close(opened.descriptor)
+                        }
+                    }
+                    result.withLock { $0 = attempt }
+                }
+                if done.wait(timeout: .now() + 2) != .success {
+                    // Keep the peer open even if the worker has not been scheduled yet.
+                    Issue.record("spawn waited for a FIFO peer")
+                    let peer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+                    try #require(peer >= 0)
+                    done.notify(queue: .global()) { _ = close(peer) }
+                    try #require(done.wait(timeout: .now() + 2) == .success)
+                    return
+                }
+                #expect(throws: WASIAbi.Errno.ENOTSUP) { try result.withLock { try $0?.get() } }
+            }
+            try checkRejectedFIFO(.read, target: 0)
+            try checkRejectedFIFO(.write, target: 1)
+            try bridge.withExactProcessSnapshot { _, _ in
+                #expect(throws: WASIAbi.Errno.ENOTDIR) {
                     let opened = try bridge.openSpawnFile(
-                        directory: 3, path: "fifo", oflags: [], accessMode: .read,
+                        directory: 3, path: "fifo", oflags: .DIRECTORY, accessMode: .read,
                         fdflags: [], symlinkFollow: true, mode: 0, target: 0)
                     _ = close(opened.descriptor)
                 }
-                result.withLock { $0 = attempt }
+                #expect(throws: WASIAbi.Errno.EEXIST) {
+                    let opened = try bridge.openSpawnFile(
+                        directory: 3, path: "fifo", oflags: [.CREAT, .EXCL], accessMode: .write,
+                        fdflags: [], symlinkFollow: true, mode: 0o600, target: 1)
+                    _ = close(opened.descriptor)
+                }
             }
-            if done.wait(timeout: .now() + 2) != .success {
-                // Release a blocked open on a regressed runtime.
-                let peer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
-                defer { if peer >= 0 { _ = close(peer) } }
-                _ = done.wait(timeout: .now() + 2)
-                Issue.record("spawn waited for a FIFO peer")
+
+            // A rejected read must not briefly open the FIFO and release a waiting writer.
+            let started = DispatchSemaphore(value: 0)
+            let writer = DispatchGroup()
+            let writerPort = Mutex<mach_port_t>(0)
+            writer.enter()
+            Thread {
+                defer { writer.leave() }
+                let port = mach_thread_self()
+                defer { mach_port_deallocate(mach_task_self_, port) }
+                writerPort.withLock { $0 = port }
+                started.signal()
+                let fd = open(fifo.path, O_WRONLY | O_CLOEXEC)
+                if fd >= 0 { _ = close(fd) }
+            }.start()
+            do {
+                defer {
+                    let peer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
+                    if peer >= 0 { writer.notify(queue: .global()) { _ = close(peer) } }
+                }
+                try #require(started.wait(timeout: .now() + 5) == .success)
+                try requireWaitingThread(writerPort.withLock { $0 })
+                try checkRejectedFIFO(.read, target: 0)
+                #expect(writer.wait(timeout: .now() + 0.1) == .timedOut)
             }
-            #expect(throws: WASIAbi.Errno.ENOTSUP) { try result.withLock { try $0?.get() } }
+            try #require(writer.wait(timeout: .now() + 2) == .success)
 
             // A missing NONBLOCK flag must fail the assertion without hanging this test.
             let peer = open(fifo.path, O_RDWR | O_NONBLOCK | O_CLOEXEC)
             try #require(peer >= 0)
             defer { _ = close(peer) }
-            let reader = try bridge.openSpawnFile(
-                directory: 3, path: "fifo", oflags: [], accessMode: .read,
-                fdflags: .NONBLOCK, symlinkFollow: true, mode: 0, target: 0)
-            defer { _ = close(reader.descriptor) }
-            let readerFlags = fcntl(reader.descriptor, F_GETFL)
-            try #require(readerFlags >= 0)
-            #expect(readerFlags & O_NONBLOCK != 0)
+            try bridge.withExactProcessSnapshot { _, _ in
+                let reader = try bridge.openSpawnFile(
+                    directory: 3, path: "fifo", oflags: [], accessMode: .read,
+                    fdflags: .NONBLOCK, symlinkFollow: true, mode: 0, target: 0)
+                defer { _ = close(reader.descriptor) }
+                let readerFlags = fcntl(reader.descriptor, F_GETFL)
+                try #require(readerFlags >= 0)
+                #expect(readerFlags & O_NONBLOCK != 0)
 
-            let log = try bridge.openSpawnFile(
-                directory: 3, path: "log", oflags: .CREAT, accessMode: .write,
-                fdflags: .APPEND, symlinkFollow: true, mode: 0o600, target: 1)
-            defer { _ = close(log.descriptor) }
-            let flags = fcntl(log.descriptor, F_GETFL)
-            try #require(flags >= 0)
-            #expect(flags & (O_APPEND | O_NONBLOCK) == O_APPEND)
+                let log = try bridge.openSpawnFile(
+                    directory: 3, path: "log", oflags: .CREAT, accessMode: .write,
+                    fdflags: .APPEND, symlinkFollow: true, mode: 0o600, target: 1)
+                defer { _ = close(log.descriptor) }
+                let flags = fcntl(log.descriptor, F_GETFL)
+                try #require(flags >= 0)
+                #expect(flags & (O_APPEND | O_NONBLOCK) == O_APPEND)
+            }
         }
 
         @Test func closingTheTableDoesNotWaitForFIFOOpen() throws {
