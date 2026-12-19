@@ -4,10 +4,12 @@ import WasmTypes
 #if os(iOS)
     import Darwin
 
-    private typealias OpenWorkerNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
-    private let openWorkerNullDevice = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "herdr_worker_open_null_device").map {
-        unsafeBitCast($0, to: OpenWorkerNullDevice.self)
+    private typealias OpenNullDevice = @convention(c) (CInt, UnsafeMutablePointer<CInt>) -> CInt
+    private func nullDeviceCallback(_ name: String) -> OpenNullDevice? {
+        dlsym(UnsafeMutableRawPointer(bitPattern: -2), name).map { unsafeBitCast($0, to: OpenNullDevice.self) }
     }
+    private let openWorkerNullDevice = nullDeviceCallback("herdr_worker_open_null_device")
+    private let openSceneNullDevice = nullDeviceCallback("ashell_scene_open_null_device")
 #endif
 
 struct DirEntry {
@@ -46,7 +48,8 @@ extension DirEntry: WASIDir, FdWASIEntry {
         oflags: WASIAbi.Oflags,
         accessMode: FileAccessMode,
         fdflags: WASIAbi.Fdflags,
-        beneathPermissions: FileDescriptor.FilePermissions? = nil
+        beneathPermissions: FileDescriptor.FilePermissions? = nil,
+        forSpawn: Bool = false
     ) throws -> FileDescriptor {
         var options: FileDescriptor.OpenOptions = []
         if !symlinkFollow {
@@ -96,20 +99,38 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
 
         #if os(iOS)
-            // Exact workers can ask their broker for the fixed null device, not /dev.
-            // Shell write redirections use create/truncate or append; these flags
-            // do not affect this device and are not passed to the broker.
+            // A worker broker error must never fall back to the scene.
+            let openNullDevice = openWorkerNullDevice ?? (forSpawn ? openSceneNullDevice : nil)
+            let isNull = confinesPaths && preopenPath == "/" && (forSpawn
+                ? GuestPath(path).components.filter { $0 != .currentDirectory } == [.regular("dev"), .regular("null")]
+                : path == "dev/null" || path == "/dev/null")
             let nullOpenFlags: WASIAbi.Oflags = accessMode.contains(.write) ? [.CREAT, .TRUNC] : []
             let nullFdFlags: WASIAbi.Fdflags = accessMode.contains(.write) ? [.APPEND] : []
-            if confinesPaths, preopenPath == "/", (path == "dev/null" || path == "/dev/null"),
-                oflags.isSubset(of: nullOpenFlags), fdflags.isSubset(of: nullFdFlags), let openWorkerNullDevice
-            {
+            let ordinaryNull = oflags.isSubset(of: nullOpenFlags) && fdflags.isSubset(of: nullFdFlags)
+            if isNull, forSpawn, openNullDevice == nil { throw WASIAbi.Errno.ENOTSUP }
+            if isNull, let openNullDevice, forSpawn || ordinaryNull {
+                // Spawn must not fall through and create a file behind the device.
+                if forSpawn {
+                    if options.contains(.directory) || path.hasSuffix("/.") { throw WASIAbi.Errno.ENOTDIR }
+                    if oflags.contains([.CREAT, .EXCL]) { throw WASIAbi.Errno.EEXIST }
+                    guard oflags.isSubset(of: [.CREAT, .TRUNC]), fdflags.isSubset(of: [.APPEND, .NONBLOCK]) else {
+                        throw WASIAbi.Errno.ENOTSUP
+                    }
+                }
                 let access: CInt = mode == .readWrite ? O_RDWR : (mode == .writeOnly ? O_WRONLY : O_RDONLY)
                 var opened: CInt = -1
-                let error = openWorkerNullDevice(access, &opened)
+                let error = openNullDevice(access, &opened)
                 if error != 0 { throw _wasiError(fromErrno: error) }
                 guard opened >= 0 else { throw WASIAbi.Errno.EIO }
-                return FileDescriptor(rawValue: opened)
+                let device = FileDescriptor(rawValue: opened)
+                if forSpawn, !fdflags.isEmpty {
+                    do {
+                        try device.setStatus(try device.status().union(fdflags.platformOpenOptions))
+                    } catch {
+                        throw CleanupFailure.preserving(error, cleanup: device.close)
+                    }
+                }
+                return device
             }
             if !confinesPaths {
                 if isSyntheticTTY(path: path) {
@@ -159,11 +180,35 @@ extension DirEntry: WASIDir, FdWASIEntry {
         #if (os(macOS) || os(iOS)) && FileSystem
             if let beneathPermissions {
                 guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
-                if fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
-                if options.contains(.create) {
+                // Even a nonblocking open can wake a waiting FIFO peer. Check
+                // beneath the grant first, then inspect the opened descriptor
+                // as well in case the target changed during lookup.
+                if forSpawn, !options.contains(.directory), !fdflags.contains(.NONBLOCK), !oflags.contains([.CREAT, .EXCL]) {
+                    do {
+                        let info = try WASIBridgeToHost.confinedStat(
+                            directory: fd.rawValue, path: path, symlinkFollow: symlinkFollow)
+                        guard info.st_mode & S_IFMT != S_IFIFO else { throw WASIAbi.Errno.ENOTSUP }
+                    } catch WASIAbi.Errno.ENOENT where oflags.contains(.CREAT) {
+                        // Let the confined open create the missing file.
+                    }
+                }
+                if forSpawn || fdflags.contains(.NONBLOCK) { options.insert(.nonBlocking) }
+                if forSpawn || options.contains(.create) {
                     options.formUnion(fdflags.platformOpenOptions.intersection([.dataSync, .fileSync]))
                 }
-                return try fd.openBeneath(at: path, mode, options: options, permissions: beneathPermissions)
+                let opened = try fd.openBeneath(at: path, mode, options: options, permissions: beneathPermissions)
+                guard forSpawn, !fdflags.contains(.NONBLOCK) else { return opened }
+                do {
+                    var info = stat()
+                    try valueOrErrno { fstat(opened.rawValue, &info) }
+                    guard info.st_mode & S_IFMT != S_IFIFO else {
+                        throw options.contains(.directory) ? WASIAbi.Errno.ENOTDIR : WASIAbi.Errno.ENOTSUP
+                    }
+                    try opened.setStatus(try opened.status().subtracting(.nonBlocking))
+                    return opened
+                } catch {
+                    throw CleanupFailure.preserving(error, cleanup: opened.close)
+                }
             }
         #endif
         return try SandboxPrimitives.openAt(
