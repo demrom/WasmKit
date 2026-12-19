@@ -301,6 +301,177 @@
             }
         }
 
+        @Test func preview1CanUseAProcessDirectoryThroughSearchOnlyAncestors() throws {
+            guard #available(macOS 26, iOS 26, *), geteuid() != 0 else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let ancestor = root.appendingPathComponent("search")
+            try fm.createDirectory(at: ancestor.appendingPathComponent("home"), withIntermediateDirectories: true)
+            defer {
+                _ = chmod(ancestor.path, 0o700)
+                try? fm.removeItem(at: root)
+            }
+            try #require(chmod(ancestor.path, 0o100) == 0)
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
+                    capabilities: [.fileSystem], stubUnlinked: false)
+                let filestat = try #require(functions["path_filestat_get"])
+                let memory = TestSupport.TestGuestMemory()
+                func lookup(_ path: String, follow: Bool = true) throws -> [Value] {
+                    memory.write(Array(path.utf8), at: 0)
+                    return try filestat.implementation(memory, [
+                        .i32(3), .i32(follow ? 1 : 0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(128),
+                    ])
+                }
+
+                try fm.createSymbolicLink(atPath: root.appendingPathComponent("link").path, withDestinationPath: "search/home")
+                let openPath = try #require(functions["path_open"])
+                func openDirectory(_ path: String, follow: Bool) throws -> [Value] {
+                    memory.write(Array(path.utf8), at: 0)
+                    return try openPath.implementation(memory, [
+                        .i32(3), .i32(follow ? 1 : 0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(0),
+                        .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(64),
+                    ])
+                }
+                #expect(try openDirectory("link", follow: false) == [.i32(UInt32(WASIAbi.Errno.ELOOP.rawValue))])
+                #expect(try openDirectory("link/", follow: false) == [.i32(UInt32(WASIAbi.Errno.ELOOP.rawValue))])
+                #expect(try openDirectory("link/", follow: true) == [.i32(0)])
+                #expect(try openDirectory("link/.", follow: false) == [.i32(UInt32(WASIAbi.Errno.ELOOP.rawValue))])
+                #expect(try openDirectory("link/.", follow: true) == [.i32(0)])
+                #expect(try openDirectory("", follow: false) == [.i32(0)])
+                let directory = "search/home/.gnupg"
+                let file = directory + "/pubring.kbx"
+                try bridge.createProcessDirectory(directory: 3, path: directory, mode: 0o700)
+                #expect(try lookup(directory) == [.i32(0)])
+                #expect(try lookup(directory, follow: false) == [.i32(0)])
+                #expect(try lookup(file) == [.i32(UInt32(WASIAbi.Errno.ENOENT.rawValue))])
+                _ = try openGuestFile(file, in: bridge, rights: .FD_WRITE, flags: [.CREAT, .EXCL])
+                _ = try openGuestFile(file, in: bridge, rights: .FD_READ)
+                #expect(try lookup(file) == [.i32(0)])
+                let rename = try #require(functions["path_rename"])
+                let backup = file + ".bak"
+                memory.write(Array(file.utf8), at: 0)
+                memory.write(Array(backup.utf8), at: 64)
+                #expect(try rename.implementation(memory, [
+                    .i32(3), .i32(0), .i32(UInt32(file.utf8.count)), .i32(3), .i32(64), .i32(UInt32(backup.utf8.count)),
+                ]) == [.i32(0)])
+                #expect(try lookup(backup) == [.i32(0)])
+                #expect(try lookup(file) == [.i32(UInt32(WASIAbi.Errno.ENOENT.rawValue))])
+                // GnuPG must unlink its temporary lock before it can reopen the keybox.
+                let unlink = try #require(functions["path_unlink_file"])
+                memory.write(Array(backup.utf8), at: 0)
+                #expect(try unlink.implementation(memory, [
+                    .i32(3), .i32(0), .i32(UInt32(backup.utf8.count)),
+                ]) == [.i32(0)])
+                #expect(try lookup(backup) == [.i32(UInt32(WASIAbi.Errno.ENOENT.rawValue))])
+                try #require(chmod(ancestor.path, 0) == 0)
+                #expect(try lookup(directory) == [.i32(UInt32(WASIAbi.Errno.EACCES.rawValue))])
+            }
+        }
+
+        @Test func preview1KeepsDirectorySemanticsForTerminalDot() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root.appendingPathComponent("d"), withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
+                    capabilities: [.stdio, .fileSystem], stubUnlinked: false)
+                try fm.createSymbolicLink(atPath: root.appendingPathComponent("alias").path, withDestinationPath: "d/.")
+                let openPath = try #require(functions["path_open"])
+                let stat = try #require(functions["fd_fdstat_get"])
+                let memory = TestSupport.TestGuestMemory()
+                for path in ["d/.", "alias"] {
+                    for rights: WASIAbi.Rights in [.FD_WRITE, [.FD_READ, .FD_WRITE]] {
+                        memory.write(Array(path.utf8), at: 0)
+                        try #require(try openPath.implementation(memory, [
+                            .i32(3), .i32(path == "alias" ? 1 : 0), .i32(0), .i32(UInt32(path.utf8.count)), .i32(0),
+                            .i64(rights.rawValue), .i64(0), .i32(0), .i32(64),
+                        ]) == [.i32(0)])
+                        let slot = memory.read(count: 4, at: 64).withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self)) }
+                        #expect(try stat.implementation(memory, [.i32(slot), .i32(0)]) == [.i32(0)])
+                        #expect(memory.read(count: 1) == [WASIAbi.FileType.DIRECTORY.rawValue])
+                    }
+                }
+            }
+        }
+
+        @Test func preview1ResolvesPathsLongerThanOneHostCall() throws {
+            guard #available(macOS 26, iOS 26, *) else { return }
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let fd = open(root.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            try #require(fd >= 0)
+            defer { _ = close(fd) }
+            var parent = dup(fd)
+            try #require(parent >= 0)
+            defer { _ = close(parent) }
+            let component = String(repeating: "d", count: 140)
+            var path = ""
+            while path.utf8.count <= Int(PATH_MAX) {
+                try #require(mkdirat(parent, component, 0o700) == 0)
+                let next = openat(parent, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+                try #require(next >= 0)
+                _ = close(parent)
+                parent = next
+                path += component + "/"
+            }
+            path += "file"
+            let bridge = try WASIBridgeToHost(fileSystem: .host())
+            try bridge.runAndClose { bridge in
+                try bridge.installExactProcessDescriptors([
+                    .init(descriptor: fd, slot: 3, closeOnExec: false, kind: .directory(preopen: "."))
+                ])
+                _ = try openGuestFile(path, in: bridge, rights: .FD_WRITE, flags: [.CREAT, .EXCL])
+                let functions: [String: WASIHostFunction<TestSupport.TestGuestMemory>] = bridge.hostFunctions(
+                    capabilities: [.fileSystem], stubUnlinked: false)
+                let filestat = try #require(functions["path_filestat_get"])
+                let rename = try #require(functions["path_rename"])
+                let memory = TestSupport.TestGuestMemory()
+                // A short guest path can exceed the same limit after a symlink expands.
+                let prefix = String(repeating: component + "/", count: 5)
+                try #require(symlinkat(prefix, fd, "short") == 0)
+                let alias = "short/" + path.dropFirst(prefix.count)
+                try #require(alias.utf8.count < Int(PATH_MAX))
+                let openPath = try #require(functions["path_open"])
+                for name in [path, alias] {
+                    let length = UInt32(name.utf8.count)
+                    memory.write(Array(name.utf8), at: 0)
+                    #expect(try filestat.implementation(memory, [
+                        .i32(3), .i32(1), .i32(0), .i32(length), .i32(4096),
+                    ]) == [.i32(0)])
+                    #expect(try openPath.implementation(memory, [
+                        .i32(3), .i32(1), .i32(0), .i32(length), .i32(0),
+                        .i64(WASIAbi.Rights.FD_READ.rawValue), .i64(0), .i32(0), .i32(4096),
+                    ]) == [.i32(0)])
+                }
+                let length = UInt32(alias.utf8.count)
+                memory.write(Array(alias.utf8), at: 0)
+                memory.write(Array("moved".utf8), at: UInt(length))
+                #expect(try rename.implementation(memory, [
+                    .i32(3), .i32(0), .i32(length), .i32(3), .i32(length), .i32(5),
+                ]) == [.i32(0)])
+                _ = try openGuestFile("moved", in: bridge, rights: .FD_READ)
+            }
+        }
+
         @Test func processMkdirResolvesOnlyConfinedParents() throws {
             guard #available(macOS 26, iOS 26, *) else { return }
             let fm = FileManager.default

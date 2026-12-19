@@ -409,8 +409,11 @@ struct FileDescriptor: Sendable, Hashable {
 
     #if (os(macOS) || os(iOS)) && FileSystem
         @available(macOS 26, iOS 26, *)
-        func openBeneath(at path: String, _ mode: AccessMode, options: OpenOptions, permissions: FilePermissions) throws -> FileDescriptor {
-            let flags = _posixAccessFlags(mode) | _posixOpenFlags(options) | O_RESOLVE_BENEATH | O_NOCTTY
+        func openBeneath(
+            at path: String, _ mode: AccessMode, options: OpenOptions, permissions: FilePermissions, noFollowAny: Bool = false
+        ) throws -> FileDescriptor {
+            var flags = _posixAccessFlags(mode) | _posixOpenFlags(options) | O_RESOLVE_BENEATH | O_NOCTTY
+            if noFollowAny { flags = (flags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY }
             let opened = path.withCString { openat(rawValue, $0, flags, _palMode(permissions)) }
             guard opened >= 0 else {
                 let error = errno

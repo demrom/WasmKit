@@ -74,7 +74,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
         // A trailing "/" is dropped by guest path parsing, but it means the
         // last component is expected to be a directory, so check it here
         // before parsing the path string.
-        if path.hasSuffix("/") {
+        if SandboxPrimitives.pathHasTrailingSlash(path) {
             options.insert(.directory)
         }
 
@@ -178,6 +178,29 @@ extension DirEntry: WASIDir, FdWASIEntry {
         #endif
         if confinesPaths { options.insert(.closeOnExec) }
         #if (os(macOS) || os(iOS)) && FileSystem
+            // Preview 1 must be able to reopen what the process API created.
+            // Walking each ancestor with O_RDONLY also requires directory listing rights.
+            if #available(macOS 26, iOS 26, *), confinesPaths, beneathPermissions == nil {
+                // A symlink can hide a terminal dot (alias -> d/.). Preserve the
+                // walker's directory semantics for write and creation flags.
+                if accessMode.contains(.write) || !oflags.isEmpty {
+                    do {
+                        return try SandboxPrimitives.openAt(
+                            start: fd, path: GuestPath(path), mode: mode, options: options, permissions: .ownerReadWrite)
+                    } catch WASIAbi.Errno.EACCES, WASIAbi.Errno.EPERM {
+                        // A search-only ancestor can deny the walk. Let Darwin check the full path below.
+                    }
+                }
+                // Preview 1 used to walk every component with O_NOFOLLOW when
+                // following was disabled. Darwin's O_NOFOLLOW alone checks only the leaf.
+                let target = path.isEmpty ? "." : path
+                do {
+                    return try fd.openBeneath(
+                        at: target, mode, options: options, permissions: .ownerReadWrite, noFollowAny: !symlinkFollow)
+                } catch WASIAbi.Errno.ENAMETOOLONG {
+                    // A symlink can expand a short path beyond PATH_MAX. Walk it component by component below.
+                }
+            }
             if let beneathPermissions {
                 guard #available(macOS 26, iOS 26, *) else { throw WASIAbi.Errno.ENOTSUP }
                 // Even a nonblocking open can wake a waiting FIFO peer. Check
@@ -250,7 +273,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func removeFile(atPath path: String) throws {
-        let result = try operationParent(path: path)
+        let result = try fileMutationParent(path: path)
         try result.withFields { dir, basename in
             try dir.remove(at: basename, options: [])
         }
@@ -273,9 +296,22 @@ extension DirEntry: WASIDir, FdWASIEntry {
         }
     }
 
+    private func fileMutationParent(path: String) throws -> SplitPath {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if #available(macOS 26, iOS 26, *), confinesPaths {
+                do {
+                    return try SandboxPrimitives.openProcessParent(start: fd, path: path)
+                } catch WASIAbi.Errno.ENAMETOOLONG {
+                    return try SandboxPrimitives.openParent(start: fd, path: path)
+                }
+            }
+        #endif
+        return try operationParent(path: path)
+    }
+
     private func renameParent(path: String) throws -> SplitPath {
         #if os(iOS)
-            if confinesPaths { return try operationParent(path: path) }
+            if confinesPaths { return try fileMutationParent(path: path) }
             guard let (parent, basename) = splitParent(path: path) else {
                 throw WASIAbi.Errno.ENOENT
             }
@@ -289,7 +325,7 @@ extension DirEntry: WASIDir, FdWASIEntry {
             )
             return SplitPath(parentFd: parentFd, basename: basename.string, isTemporary: true)
         #else
-            return try operationParent(path: path)
+            return try fileMutationParent(path: path)
         #endif
     }
 
@@ -391,6 +427,16 @@ extension DirEntry: WASIDir, FdWASIEntry {
     }
 
     func attributes(path: String, symlinkFollow: Bool) throws -> WASIAbi.Filestat {
+        #if (os(macOS) || os(iOS)) && FileSystem
+            if #available(macOS 26, iOS 26, *), confinesPaths {
+                do {
+                    let info = try WASIBridgeToHost.confinedStat(directory: fd.rawValue, path: path, symlinkFollow: symlinkFollow)
+                    return WASIAbi.Filestat(stat: FileDescriptor.Attributes(rawValue: info))
+                } catch WASIAbi.Errno.ENAMETOOLONG {
+                    // Fall through to the component walker, as in openFile.
+                }
+            }
+        #endif
         if confinesPaths && symlinkFollow {
             return try SandboxPrimitives.withMetadataTarget(start: fd, path: path) { parent, name in
                 try WASIAbi.Filestat(stat: parent.attributes(at: name, options: [.noFollow]))
